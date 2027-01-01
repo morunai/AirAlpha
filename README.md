@@ -1,0 +1,35 @@
+# AirAlpha
+
+AirAlpha explores sending an original JPEG from Sony α6700 playback directly to the built-in AirDrop receiver on an iPhone. The goal is offline transfer without a companion app, a computer or an accessory.
+
+**Status — offline development only.** The C library builds for Linux AArch64. It has never been run on an α6700 or tested against an iPhone. There is no camera installer or flashable image.
+
+## Current scope
+
+- Select a JPEG through platform callbacks and hold its bytes in a caller-owned buffer.
+- Encode and parse AirDrop DNS-SD messages. The codec does not operate a radio.
+- Encode discovery and consent requests, bind each offer to a photo and session, and stream a CPIO/DVZIP upload.
+- Distinguish an HTTP acknowledgement from rejection or uncertain delivery. An acknowledgement alone cannot confirm that Photos saved the image.
+
+Camera playback bindings, an AWDL transport on the target radio, a verified TLS connection to the intended iPhone and a compatible camera runtime remain open. Do not install the build output on a camera.
+
+## Build and test on macOS
+
+The current build uses Clang and the macOS command line tools. Run from the repository root with Python 3 installed.
+
+```sh
+make -C native BUILD="$PWD/build"
+for test in native/test_*.py; do [ "$test" = native/test_tls_session.py ] && continue; python3 "$test" || exit 1; done
+clang -std=c11 -Wall -Wextra -Werror native/discovery.c native/test_discovery.c -o build/test_discovery
+./build/test_discovery
+```
+
+The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The build checks the object format and lists unresolved runtime symbols. The tests run on the host using local fixtures.
+
+## References
+
+- [ZV-E10 AirDrop work](https://github.com/nolan2628/ZVE10-Plugin/pull/207) and [standalone client](https://github.com/williamcachamwri/zve10-airdrop)
+- [Pilot playback interface](https://github.com/Himpq/Pilot)
+- [Apple AirDrop security](https://support.apple.com/guide/security/airdrop-security-sec2261183f4/web)
+
+Independent project. No affiliation with Sony or Apple.

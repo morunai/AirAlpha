@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dylib
+*.so
+/airalpha-*/
+/build/
+/native/build/
