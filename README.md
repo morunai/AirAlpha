@@ -19,7 +19,10 @@ The current build uses Clang and the macOS command line tools. Run from the repo
 
 ```sh
 make -C native BUILD="$PWD/build"
-for test in native/test_*.py; do [ "$test" = native/test_tls_session.py ] && continue; python3 "$test" || exit 1; done
+for test in native/test_*.py; do
+    case "$test" in native/test_tls_*) continue ;; esac
+    python3 "$test" || exit 1
+done
 clang -std=c11 -Wall -Wextra -Werror native/discovery.c native/test_discovery.c -o build/test_discovery
 ./build/test_discovery
 ```
@@ -28,7 +31,13 @@ The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The bui
 
 ## Optional TLS check on macOS
 
-Run `python3 native/test_tls_session.py` with Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`. The test uses in-memory TLS connections and temporary certificates. It leaves build output in a local `airalpha-tls.*` directory.
+With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the session and writer checks separately from the portable tests.
+
+```sh
+for test in native/test_tls_*.py; do python3 "$test" || exit 1; done
+```
+
+These tests use in-memory TLS connections and temporary certificates. Build output stays in local `airalpha-tls*` directories.
 
 The host adapter requires an expected peer identity and a trusted certificate chain. Compatibility with the certificates presented by a stock iPhone in AirDrop mode is unverified. The AArch64 archive excludes this adapter.
 
