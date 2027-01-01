@@ -6,6 +6,15 @@
 #include <openssl/x509v3.h>
 #include <string.h>
 
+int aa_tls_accept_anyone(int ok, X509_STORE_CTX *ctx) {
+    (void)ok; (void)ctx; // the verify result of the connection keeps the error
+    return 1;
+}
+
+int aa_tls_is_open(const SSL *ssl) {
+    return ssl && SSL_get_verify_callback(ssl) == aa_tls_accept_anyone;
+}
+
 // Overrides a callback inherited from the store: keep OpenSSL's own verdict.
 static int keep_verdict(int ok, X509_STORE_CTX *ctx) {
     (void)ctx;
@@ -67,19 +76,21 @@ static int fill(SSL *ssl, const char *peer, const char *host, aa_session *s) {
     int version = SSL_version(ssl);
     if ((version != TLS1_2_VERSION && version != TLS1_3_VERSION) ||
         !(SSL_get_options(ssl) & SSL_OP_NO_RENEGOTIATION) || SSL_session_reused(ssl) ||
-        !(SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER) ||
-        SSL_get_verify_result(ssl) != X509_V_OK) return 0;
+        !(SSL_get_verify_mode(ssl) & SSL_VERIFY_PEER)) return 0;
+    int open = aa_tls_is_open(ssl);
+    if (open != !strcmp(peer, AA_TLS_ANYONE)) return 0;
     X509 *leaf = SSL_get0_peer_certificate(ssl);
     STACK_OF(X509) *chain = SSL_get0_verified_chain(ssl);
     // X509_V_OK is also the result when no certificate was sent.
-    if (!leaf || !chain || sk_X509_num(chain) < 1 || X509_cmp(sk_X509_value(chain, 0), leaf) ||
-        !verify(ssl, leaf, peer) || !hash_key(leaf, s->peer_key)) return 0;
+    if (!leaf || !hash_key(leaf, s->peer_key)) return 0;
+    if (!open && (SSL_get_verify_result(ssl) != X509_V_OK || !chain || sk_X509_num(chain) < 1 ||
+                  X509_cmp(sk_X509_value(chain, 0), leaf) || !verify(ssl, leaf, peer))) return 0;
     // Derived from the handshake secrets, so it is tied to this connection.
     if (SSL_export_keying_material(ssl, (unsigned char *)&s->id, sizeof s->id,
                                    label, sizeof label - 1, NULL, 0, 0) != 1 || !s->id) return 0;
     s->tls_version = (uint32_t)version;
     s->host = host;
-    s->auth = AA_AUTH_CHAIN;
+    s->auth = open ? AA_AUTH_OPEN : AA_AUTH_CHAIN;
     return 1;
 }
 

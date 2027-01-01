@@ -15,15 +15,15 @@
 // The returned SSL belongs to that OpenSSL copy. Pass it only to aa_* functions,
 // never to another OpenSSL, and pass no SSL from elsewhere to the functions here.
 //
-// TLS 1.2 or later, and the chain and name are verified in the handshake. There is
-// no way to relax this. Resumption, renegotiation and client certificates are not
-// used, and a transport that ends without close_notify is an error. Revocation is
+// TLS 1.2 or later, and the chain and name are verified in the handshake, unless the
+// caller opts out of that with AA_TLS_ANYONE, see tls_session.h. Only then is a client
+// certificate used. Resumption and renegotiation are not used, and a transport that ends without close_notify is an error. Revocation is
 // not checked. As with aa_tls_session, success is not evidence of an Apple device.
 typedef enum {
     AA_TLS_CLIENT_FAILED = 0, // final. Free ssl and close the socket
     AA_TLS_CLIENT_WANT_READ,  // wait until the socket is readable
     AA_TLS_CLIENT_WANT_WRITE, // wait until it is writable
-    AA_TLS_CLIENT_READY       // verified
+    AA_TLS_CLIENT_READY       // verified, or open to anyone if so asked
 } aa_tls_client_status;
 
 // fd: connected, non-blocking stream socket. Borrowed: it must stay open until
@@ -34,6 +34,10 @@ typedef enum {
 // pem, pem_size: one or more CERTIFICATE blocks with only white space around them.
 //   Verification must end at a self-signed certificate from here. These are the
 //   only anchors, system and OpenSSL default stores are never read. Not kept.
+//
+// With peer AA_TLS_ANYONE, pem is instead what this sender shows to the receiver: the
+//   text of aa_tls_identity_new. No SNI is sent. Anchors are refused there, and an
+//   identity is refused for any other peer.
 //
 // Returns NULL on invalid arguments or lack of memory, and performs no TLS I/O.
 // Adds nothing to this thread's OpenSSL error queue and keeps what is there, but
@@ -52,6 +56,13 @@ SSL *aa_tls_client_new(int fd, const char *peer, const char *pem, size_t pem_siz
 //   cannot be checked here. Without the flags the handshake fails instead of waiting.
 // NULL bio returns NULL. Performs no TLS I/O.
 SSL *aa_tls_client_new_bio(BIO *bio, const char *peer, const char *pem, size_t pem_size);
+
+// Makes a new P-256 key and a self-signed certificate for it as PEM, for AA_TLS_ANYONE.
+// It proves nothing about the sender. It is the same for every receiver that sees it, so
+// make a new one for each transfer, but use one for both connections of a transfer. Keep
+// it in RAM only. Returns the size without the final zero, or 0. Wipe out afterwards.
+enum { AA_TLS_IDENTITY_MAX = 2048 };
+size_t aa_tls_identity_new(char out[AA_TLS_IDENTITY_MAX]);
 
 // One step, never waits. There is no clock here: use one absolute deadline for the
 // whole handshake, check it before every step, and call aa_tls_client_free once it

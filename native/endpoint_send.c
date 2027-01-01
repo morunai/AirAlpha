@@ -7,6 +7,7 @@
 // What the handshake was told to require, not what the certificate says. A copy for
 // OPENSSL_free, because the SSL may be freed first. NULL unless there is exactly one.
 static char *required_peer(SSL *ssl) {
+    if (aa_tls_is_open(ssl)) return OPENSSL_strdup(AA_TLS_ANYONE);
     X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
     const char *host = X509_VERIFY_PARAM_get0_host(param, 0); // owned by ssl
     char *ip = X509_VERIFY_PARAM_get1_ip_asc(param);

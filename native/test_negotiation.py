@@ -160,12 +160,13 @@ def test_consent():
     assert lib.aa_take_consent(n, session()) is None
 
 BAD_SESSIONS = [dict(id=0), dict(tls_version=0), dict(tls_version=0x0302), dict(tls_version=0x0305),
-                dict(auth=0), dict(auth=3), dict(peer_key=(c.c_uint8 * 32)()), dict(host=None),
+                dict(auth=0), dict(auth=4), dict(peer_key=(c.c_uint8 * 32)()), dict(host=None),
                 dict(host=b""), dict(host=b"a\r\nX: y"), dict(host=b"fe80::1%awdl0")]
 
 def test_authentication():
     other = (c.c_uint8 * 32)(*[8]*32)
     assert not discover(n := start(), Session()) and n.state == FAILED
+    assert discover(start(), session(auth=3))  # AA_AUTH_OPEN, only on request
     for bad in BAD_SESSIONS:
         bad = session(**bad)
         assert not discover(n := start(), bad) and n.state == FAILED

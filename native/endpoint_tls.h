@@ -16,7 +16,8 @@
 //
 // TRUST comes only from trusted_peer and pem. They must be configured separately from
 // discovery: never fill trusted_peer from an aa_peer, an aa_endpoint or a receiver's
-// displayed name. No discovered name is ever used for TLS here.
+// displayed name. No discovered name is ever used for TLS here. AA_TLS_ANYONE gives up
+// this trust, and pem is the sender's own identity then, see tls_session.h.
 //
 // OWNERSHIP. While the status is WANT_*, the socket and the SSL belong to *t: the caller
 // may only wait on t->fd. READY gives both away, exactly once. In every other case the

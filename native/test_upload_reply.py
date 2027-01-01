@@ -110,7 +110,7 @@ def test_malformed():
 
 def test_session():
     zero, other = (c.c_uint8 * 32)(), (c.c_uint8 * 32)(*[8]*32)
-    for bad in (dict(id=0), dict(tls_version=0x0302), dict(auth=0), dict(auth=3), dict(peer_key=zero)):
+    for bad in (dict(id=0), dict(tls_version=0x0302), dict(auth=0), dict(auth=4), dict(peer_key=zero)):
         r = Reply()
         assert lib.aa_reply_begin(r, session(**bad)) == UNKNOWN
         assert lib.aa_reply_sent(r) == UNKNOWN and feed(r, reply()) == UNKNOWN

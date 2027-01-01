@@ -496,6 +496,46 @@ static void two_sessions(int v, const char *dir) {
     rejected_arguments_two(v);
 }
 
+// "Everyone" mode: a self-signed receiver without any name, as no anchor could verify.
+static void anyone(int v) {
+    char own[AA_TLS_IDENTITY_MAX];
+    char *anchors = ca_pem;
+    identity named = leaf, other = changed;
+    leaf = make(NULL, "stranger");
+    changed = make(NULL, "stranger");
+    CHECK(aa_tls_identity_new(own));
+    ca_pem = own;
+    expect(v, "anyone: one session", AA_TLS_ANYONE, accepting,
+           AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 200);
+    script s = accepting;
+    s.user = NO;
+    expect(v, "anyone: user said no", AA_TLS_ANYONE, s,
+           AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, AA_SEND_CANCELLED, 200);
+    s = accepting;
+    s.closes_first = 1;
+    expect_two(v, "anyone: same key", AA_TLS_ANYONE, s,
+               AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 200);
+    s.connect = CHANGED_KEY;
+    expect_two(v, "anyone: changed key", AA_TLS_ANYONE, s,
+               AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, AA_SEND_FAILED, 200);
+
+    // Nobody is asked by aa_send_photo, so it does not send to a stranger.
+    verified_link l = ready(v, AA_TLS_ANYONE);
+    aa_send_request q;
+    q = prepare(&accepting, &l, &q);
+    q.ssl = l.c.ssl;
+    q.peer = AA_TLS_ANYONE;
+    CHECK(aa_send_photo(&q, &work).stop == AA_SEND_ARGUMENT && silent(l.s.far));
+    CHECK(aa_endpoint_send(&l.c, &(aa_send_request){0}, &work, NULL).stop != AA_SEND_GO);
+    ended(&l);
+    puts("  anyone: refused without asking the user");
+
+    drop(leaf); drop(changed);
+    leaf = named;
+    changed = other;
+    ca_pem = anchors;
+}
+
 static void scenarios(int v, const char *dir) {
     script s = accepting;
     expect(v, "acknowledged", PEER, s, AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 200);
@@ -571,6 +611,7 @@ int endpoint_send_main(int argc, char **argv) {
         printf("TLS 1.%d\n", v - TLS1_2_VERSION + 2);
         scenarios(v, argv[2]);
         two_sessions(v, argv[2]);
+        anyone(v);
     }
     drop(ca); drop(leaf); drop(changed);
     free(ca_pem);

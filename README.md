@@ -11,7 +11,7 @@ AirAlpha explores sending an original JPEG from Sony α6700 playback directly to
 - Encode discovery and consent requests, bind each offer to a photo and session, and stream a CPIO/DVZIP upload.
 - Distinguish an HTTP acknowledgement from rejection or uncertain delivery. An acknowledgement alone cannot confirm that Photos saved the image.
 
-Camera playback bindings, an AWDL transport on the target radio, a verified TLS connection to the intended iPhone and a compatible camera runtime remain open. Do not install the build output on a camera.
+Camera playback bindings, an AWDL transport on the target radio, a Bluetooth wake signal and a compatible camera runtime remain open. Do not install the build output on a camera.
 
 ## Build and test on macOS
 
@@ -43,7 +43,7 @@ For a single JPEG and a preselected, verified peer, [aa_send_photo](native/send_
 
 For lower-level photo uploads, use `aa_tls_photo_send` from `native/tls_photo.h`. It checks consent against the session held by the writer. Passing a separate session and an opaque writer to the generic transfer function can send a photo to the wrong connection.
 
-The host adapter requires an expected peer identity and a trusted certificate chain. Compatibility with the certificates presented by a stock iPhone in AirDrop mode is unverified. The AArch64 archive excludes this adapter.
+By default the TLS adapter requires an expected peer identity and a trusted certificate chain. Stock iPhones are not known to present such a certificate. `AA_TLS_ANYONE` in `native/tls_session.h` is an opt-in for AirDrop's Everyone mode. It encrypts the transfer but does not authenticate the receiver, so anyone in radio range could pose as the intended iPhone. The sender must still confirm, the receiver must still accept, and the key must stay the same from discovery to upload. It has been tested only against a local OpenSSL server, never an iPhone. The AArch64 archive excludes this adapter.
 
 ## References
 

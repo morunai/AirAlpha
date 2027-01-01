@@ -244,7 +244,8 @@ static aa_send_result send_photo(const aa_send_request *req, aa_send_work *work,
                                  aa_send_confirm confirm, aa_send_connect connect) {
     aa_send_result out = {0};
     if (!req || !work || !req->ssl || !req->peer || !req->host ||
-        !req->snapshot == !req->source || !req->offer || !req->wait || !req->check) {
+        !req->snapshot == !req->source || !req->offer || !req->wait || !req->check ||
+        (!confirm && aa_tls_is_open(req->ssl))) { // nothing else says who it is
         out.stop = AA_SEND_ARGUMENT;
         return out;
     }

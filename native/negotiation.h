@@ -22,19 +22,19 @@
 //  2. Set auth only after real verification: the chain reaches a trust anchor
 //     provisioned for this purpose, or the key equals a pin the user established
 //     out of band. A pin learned from this connection is not a pin.
-//  3. Never disable verification, ignore a verifier error, or report a
-//     self-signed or unknown key as authenticated. If neither method is
-//     available, do not connect. There is no override here.
+//  3. Never report a self-signed or unknown key as authenticated. AA_AUTH_OPEN says
+//     that NOBODY checked who the peer is. Set it only if the caller asked for that,
+//     see AA_TLS_ANYONE in tls_session.h. 1, 4, 5 and 6 hold for it as well.
 //  4. Use a new nonzero id per connection. No 0-RTT, no renegotiation.
 //  5. Write the whole request before feeding the reply. Pass only decrypted,
 //     integrity-checked bytes to aa_receive.
 //  6. Call aa_abort on deadline, user cancel, TLS error or early close. A close
 //     after AA_DISCOVERED is normal, /Ask may use a new connection.
-enum { AA_AUTH_NONE = 0, AA_AUTH_CHAIN = 1, AA_AUTH_PIN = 2 };
+enum { AA_AUTH_NONE = 0, AA_AUTH_CHAIN = 1, AA_AUTH_PIN = 2, AA_AUTH_OPEN = 3 };
 typedef struct {
     uint64_t id;          // unique per connection
     uint32_t tls_version; // 0x0303 or 0x0304
-    uint32_t auth;        // AA_AUTH_CHAIN or AA_AUTH_PIN
+    uint32_t auth;        // AA_AUTH_CHAIN, AA_AUTH_PIN or AA_AUTH_OPEN
     uint8_t peer_key[32]; // SHA-256 of the peer SubjectPublicKeyInfo
     const char *host;     // Host header, e.g. "[fe80::1]:8770", no zone id
 } aa_session;

@@ -53,7 +53,8 @@ typedef enum {
     AA_SEND_TIMEOUT,      // the deadline passed
     AA_SEND_CANCELLED,    // the user cancelled
     AA_SEND_WAIT_FAILED,  // a callback returned anything else
-    AA_SEND_ARGUMENT,     // NULL argument, nothing was done
+    AA_SEND_ARGUMENT,     // NULL argument, or aa_send_photo for AA_TLS_ANYONE, which
+                          // needs a confirm. Nothing was done
     AA_SEND_FAILED        // connection not verified, offer, snapshot or ID not
                           // usable, write failed, or bad or missing reply
 } aa_send_stop;

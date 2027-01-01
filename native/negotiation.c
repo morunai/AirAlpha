@@ -229,7 +229,7 @@ static int hex(const char *s, const char *shape, int upper) {
 static int trusted(const aa_session *s) {
     static const uint8_t none[32];
     if (!s || !s->id || (s->tls_version != 0x0303 && s->tls_version != 0x0304) ||
-        (s->auth != AA_AUTH_CHAIN && s->auth != AA_AUTH_PIN) ||
+        (s->auth != AA_AUTH_CHAIN && s->auth != AA_AUTH_PIN && s->auth != AA_AUTH_OPEN) ||
         !memcmp(s->peer_key, none, sizeof none) || !printable(s->host)) return 0;
     for (const char *c = s->host; *c; ++c)
         if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') ||

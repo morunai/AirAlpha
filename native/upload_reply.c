@@ -157,7 +157,7 @@ aa_reply_outcome aa_reply_begin(aa_reply *r, const aa_session *s) {
     if (!r) return AA_REPLY_UNKNOWN;
     *r = (aa_reply){0};
     if (!s || !s->id || (s->tls_version != 0x0303 && s->tls_version != 0x0304) ||
-        (s->auth != AA_AUTH_CHAIN && s->auth != AA_AUTH_PIN) ||
+        (s->auth != AA_AUTH_CHAIN && s->auth != AA_AUTH_PIN && s->auth != AA_AUTH_OPEN) ||
         same_key(s->peer_key, none)) return r->outcome;
     r->session = s->id;
     for (int i = 0; i < 32; ++i) r->peer_key[i] = s->peer_key[i];
