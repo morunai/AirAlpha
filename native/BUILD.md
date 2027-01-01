@@ -92,7 +92,7 @@ suffix `.unchecked`.
 Add `LINK_LWIP=/abs/lwip`, the source described in [lwip_port/README.md](lwip_port/README.md),
 and `LINK_AWDL=/abs/libairalpha_awdl.a`, built as in [awdl/README.md](awdl/README.md), to the
 `make` command for one library that also has lwIP, its port, the AWDL node and the modules
-that need them: `lwip_mdns`, `lwip_stream`, `lwip_connect`, `lwip_send`, `awdl_netif` and
+that need them: `lwip_mdns`, `lwip_stream`, `lwip_connect`, `lwip_send`, `awdl_netif`, `awdl_ibss` and
 `lwip_discover`. Both steps are then run:
 `lwip_port/build.py --modules`, which also makes its own small library, and
 `link_reference.py --lwip-objects`. Without both nothing changes.
