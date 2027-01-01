@@ -37,7 +37,7 @@ With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the TLS checks sep
 for test in native/test_tls_*.py; do python3 "$test" || exit 1; done
 ```
 
-These tests use in-memory TLS connections and temporary certificates. Build output stays in local `airalpha-tls*` directories.
+These tests use temporary certificates with in-memory transports or anonymous local Unix socket pairs. They require no network or camera. Build output stays in local `airalpha-tls*` directories.
 
 For photo uploads, use `aa_tls_photo_send` from `native/tls_photo.h`. It checks consent against the session held by the writer. Passing a separate session and an opaque writer to the generic transfer function can send a photo to the wrong connection.
 
