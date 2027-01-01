@@ -1,0 +1,31 @@
+[package]
+name = "airalpha-awdl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "C ABI over owly-awdl's Node. See awdl.h."
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+# Without its driver feature this has no dependencies of its own, no build script, and is no_std.
+[dependencies.owly-awdl]
+git = "https://github.com/t4t5/owly"
+rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2"
+default-features = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+
+[workspace]

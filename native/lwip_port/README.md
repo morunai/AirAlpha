@@ -48,9 +48,10 @@ every link-local address. With one netif, lwIP does not reject an address withou
 ## Limits
 
 - Compiled and linked only. It has never run on AArch64 and has sent no packet.
-- There is no interface. The caller must supply a netif with its input and output.
-- lwIP finds neighbours with NDP only and has no call to add a static one. If AWDL peers do
-  not answer NDP, the netif needs its own `output_ip6` that derives the MAC address.
+- There is no interface here. [awdl_netif.h](../awdl_netif.h) has one for AWDL, which still
+  needs a radio backend.
+- lwIP finds neighbours with NDP only and has no call to add a static one. The
+  AWDL netif does not use NDP and derives the MAC address instead.
 - Initial sequence numbers are random for each connection. Local ports only start at a
   random number and then count up.
 - Received fragments are dropped, and datagrams larger than the MTU are not split.
