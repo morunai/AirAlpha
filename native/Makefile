@@ -71,8 +71,8 @@ check: $(LIBRARY)
 	@awk 'NF == 2 && ($$1 == "U" || $$1 == "w") { need[$$2] = 1 } NF == 3 { have[$$3] = 1 } \
 	    END { for (s in need) if (!(s in have)) print "  " s }' $(BUILD)/symbols.txt | sort
 
-# Opt-in: the TLS modules plus the modules above, for a real glibc AArch64
-# target. Never part of `make`. See BUILD.md.
+# Opt-in: the TLS and socket modules plus the modules above, for a real glibc
+# AArch64 target. Never part of `make`. See BUILD.md.
 #
 #   make tls-aarch64 TLS_SYSROOT=dir TLS_OPENSSL_INCLUDE=dir TLS_OPENSSL_LIB=dir
 #
@@ -80,7 +80,7 @@ check: $(LIBRARY)
 # result is still a static library: nothing is linked or run.
 
 TLS_MODULES = tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client \
-	send_photo verified_source
+	send_photo verified_source endpoint_connect
 TLS_BUILD = $(BUILD)/tls-aarch64
 TLS_OBJECTS = $(TLS_MODULES:%=$(TLS_BUILD)/%.o) $(MODULES:%=$(TLS_BUILD)/%.o)
 TLS_LIBRARY = $(TLS_BUILD)/libairalpha-tls.a
