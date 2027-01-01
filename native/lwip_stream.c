@@ -1,0 +1,301 @@
+#include "lwip_stream.h"
+#include "lwip/netif.h"
+#include "lwip/pbuf.h"
+#include "lwip/priv/tcp_priv.h" // tcp_abandon without RST, and tcp_input_pcb
+#include "lwip/tcp.h"
+#include <string.h>
+
+#if LWIP_IPV4 || !LWIP_IPV6_SCOPES || IPV6_CUSTOM_SCOPES || !LWIP_CALLBACK_API || !NO_SYS
+#error "needs the single-threaded, IPv6-only, scoped lwIP of lwip_port/lwipopts.h"
+#endif
+#if LWIP_WND_SCALE || TCP_SND_BUF > 0xffff
+#error "TCP windows must fit 16 bits"
+#endif
+_Static_assert(AA_LWIP_STREAM_RX == TCP_WND, "the ring must hold one receive window");
+
+// The zone is the netif index, so the index must still lead to the same netif. A removed
+// netif is only compared here, never read.
+static int link_up(const struct netif *netif, uint32_t scope_id) {
+    return scope_id && scope_id <= 0xff && netif_get_by_index((u8_t)scope_id) == netif &&
+           netif && netif_is_up(netif) && netif_is_link_up(netif);
+}
+
+// Ends the connection and forgets unread data. Never from inside a callback for pcb.
+static void drop(aa_lwip_stream *s, int reset) {
+    struct tcp_pcb *pcb = s->pcb;
+    s->pcb = NULL;
+    s->head = s->used = 0;
+    if (!pcb) return;
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_sent(pcb, NULL);
+    tcp_err(pcb, NULL); // or tcp_abandon would report its own abort
+    tcp_poll(pcb, NULL, 0);
+    s->busy = 1; // the RST runs the output function of the netif
+    tcp_abandon(pcb, reset);
+    s->busy = 0;
+}
+
+// Runs check. Returns the status that follows from it, and in *same whether the link is
+// still the selected one, which decides alone whether anything may be sent.
+static int ask(aa_lwip_stream *s, int *same) {
+    aa_link current = {0};
+    s->busy = 1;
+    int answer = s->check(s->ctx, &current);
+    s->busy = 0;
+    *same = current.scope_id == s->link.scope_id &&
+            current.generation == s->link.generation && link_up(s->netif, s->link.scope_id);
+    if (answer == AA_LWIP_STREAM_TIMEOUT || answer == AA_LWIP_STREAM_CANCELLED) return answer;
+    if (answer) return AA_LWIP_STREAM_CHECK;
+    return *same ? AA_LWIP_STREAM_OPEN : AA_LWIP_STREAM_LINK;
+}
+
+static int inside(const aa_lwip_stream *s) {
+    return s->busy || (s->pcb && s->pcb == tcp_input_pcb);
+}
+
+// The gate before all I/O. After 0 nothing may be read or sent.
+static int usable(aa_lwip_stream *s) {
+    if (!s || inside(s)) return 0;
+    if (s->status != AA_LWIP_STREAM_OPEN && s->status != AA_LWIP_STREAM_RESET) return 0;
+    int same, status = ask(s, &same);
+    if (s->status == AA_LWIP_STREAM_CANCELLED) status = s->status; // check tried to close
+    if (status == AA_LWIP_STREAM_OPEN) return 1;
+    s->status = status;
+    drop(s, same);
+    return 0;
+}
+
+// Errors stay queued in lwIP, which tries again from its timers. If the route is gone, the
+// next check ends the connection.
+static void output(aa_lwip_stream *s) {
+    s->busy = 1;
+    tcp_output(s->pcb);
+    s->busy = 0;
+}
+
+static int has_room(const aa_lwip_stream *s) {
+    return !s->stalled && tcp_sndbuf(s->pcb) && tcp_sndqueuelen(s->pcb) < TCP_SND_QUEUELEN;
+}
+
+// lwIP callbacks. They only note what happened: no lwIP call that could free the pcb, and
+// nothing of the caller.
+
+static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
+    (void)pcb; (void)err; // always ERR_OK
+    aa_lwip_stream *s = arg;
+    if (!p) {
+        s->eof = 1;
+        return ERR_OK;
+    }
+    // Cannot happen, as the window is only opened by reading. lwIP then keeps p, one at
+    // most, and offers it again.
+    if (p->tot_len > sizeof s->rx - s->used) return ERR_MEM;
+    size_t at = (s->head + s->used) % sizeof s->rx;
+    u16_t first = (u16_t)LWIP_MIN(p->tot_len, sizeof s->rx - at);
+    pbuf_copy_partial(p, s->rx + at, first, 0);
+    if (first < p->tot_len) pbuf_copy_partial(p, s->rx, (u16_t)(p->tot_len - first), first);
+    s->used += p->tot_len;
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t length) {
+    (void)pcb; (void)length;
+    ((aa_lwip_stream *)arg)->stalled = 0;
+    return ERR_OK;
+}
+
+// Twice a second. For memory that something else than this connection has freed.
+static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
+    return on_sent(arg, pcb, 0);
+}
+
+// lwIP frees the pcb itself. Unread data stays readable.
+static void on_error(void *arg, err_t err) {
+    aa_lwip_stream *s = arg;
+    s->pcb = NULL;
+    if (s->status != AA_LWIP_STREAM_OPEN) return;
+    s->status = AA_LWIP_STREAM_RESET;
+    s->error = err;
+}
+
+// The BIO. Its data is the stream, or NULL once that was closed.
+
+static int bio_read(BIO *bio, char *out, int size) {
+    aa_lwip_stream *s = BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    if (!out || size <= 0) return 0;
+    if (!usable(s)) return -1;
+    if (!s->used) {
+        if (s->status != AA_LWIP_STREAM_OPEN) return -1;
+        if (s->eof) return 0;
+        BIO_set_retry_read(bio);
+        return -1;
+    }
+    size_t n = LWIP_MIN((size_t)size, s->used);
+    size_t first = LWIP_MIN(n, sizeof s->rx - s->head);
+    memcpy(out, s->rx + s->head, first);
+    memcpy(out + first, s->rx, n - first);
+    s->head = (s->head + n) % sizeof s->rx;
+    s->used -= n;
+    if (s->pcb) {
+        s->busy = 1; // may send a window update
+        tcp_recved(s->pcb, (u16_t)n);
+        s->busy = 0;
+    }
+    return (int)n;
+}
+
+static int bio_write(BIO *bio, const char *in, int size) {
+    aa_lwip_stream *s = BIO_get_data(bio);
+    BIO_clear_retry_flags(bio);
+    if (!in || size <= 0) return 0;
+    if (!usable(s) || !s->pcb) return -1;
+    // tcp_write takes all or nothing, so one segment at a time uses what memory there is.
+    size_t done = 0;
+    err_t err = ERR_OK;
+    while (done < (size_t)size && has_room(s)) {
+        size_t n = LWIP_MIN((size_t)size - done, tcp_sndbuf(s->pcb));
+        n = LWIP_MIN(n, tcp_mss(s->pcb));
+        err = tcp_write(s->pcb, in + done, (u16_t)n, TCP_WRITE_FLAG_COPY);
+        if (err != ERR_OK) break;
+        done += n;
+    }
+    if (err != ERR_OK && err != ERR_MEM) {
+        s->status = AA_LWIP_STREAM_RESET;
+        s->error = err;
+        drop(s, 1);
+        return -1;
+    }
+    if (done < (size_t)size) s->stalled = 1;
+    output(s);
+    if (done) return (int)done;
+    BIO_set_retry_write(bio);
+    return -1;
+}
+
+static long bio_ctrl(BIO *bio, int command, long number, void *pointer) {
+    (void)pointer;
+    aa_lwip_stream *s = BIO_get_data(bio);
+    switch (command) {
+    case BIO_CTRL_FLUSH:
+        BIO_clear_retry_flags(bio);
+        if (!usable(s) || !s->pcb) return 0;
+        output(s);
+        return 1;
+    case BIO_CTRL_PENDING:
+        return s ? (long)s->used : 0;
+    case BIO_CTRL_EOF:
+        // Only the peer's FIN. OpenSSL would report a failure as the end of the stream.
+        return s && !s->used && s->eof && s->status == AA_LWIP_STREAM_OPEN;
+    case BIO_CTRL_GET_CLOSE:
+        return BIO_get_shutdown(bio);
+    case BIO_CTRL_SET_CLOSE:
+        BIO_set_shutdown(bio, (int)number);
+        return 1;
+    default:
+        return 0; // also BIO_CTRL_DUP: there is only one connection
+    }
+}
+
+static int bio_destroy(BIO *bio) {
+    if (!bio) return 0;
+    aa_lwip_stream *s = BIO_get_data(bio);
+    if (s) s->bio = NULL;
+    BIO_set_data(bio, NULL);
+    return 1;
+}
+
+// Made once and kept, as a BIO may outlive its stream. Only the owner thread comes here.
+static const BIO_METHOD *bio_method(void) {
+    static BIO_METHOD *method;
+    if (method) return method;
+    int type = BIO_get_new_index();
+    if (type == -1) return NULL;
+    BIO_METHOD *m = BIO_meth_new(type | BIO_TYPE_SOURCE_SINK, "lwIP TCP");
+    if (!m) return NULL;
+    if (!BIO_meth_set_read(m, bio_read) || !BIO_meth_set_write(m, bio_write) ||
+        !BIO_meth_set_ctrl(m, bio_ctrl) || !BIO_meth_set_destroy(m, bio_destroy)) {
+        BIO_meth_free(m);
+        return NULL;
+    }
+    return method = m;
+}
+
+static int matches(const struct tcp_pcb *pcb, const aa_endpoint_address *want) {
+    const ip6_addr_t *remote = ip_2_ip6(&pcb->remote_ip), *local = ip_2_ip6(&pcb->local_ip);
+    _Static_assert(sizeof remote->addr == sizeof want->ipv6, "IPv6 address size");
+    return pcb->state == ESTABLISHED && pcb->remote_port == want->port &&
+           !memcmp(remote->addr, want->ipv6, sizeof want->ipv6) && // both in network order
+           ip6_addr_islinklocal(remote) && ip6_addr_zone(remote) == want->scope_id &&
+           ip6_addr_islinklocal(local) && ip6_addr_zone(local) == want->scope_id &&
+           (pcb->netif_idx == NETIF_NO_INDEX || pcb->netif_idx == want->scope_id) &&
+           // Unused, as far as can be seen: nothing unread and nothing queued.
+           !pcb->refused_data && pcb->rcv_wnd == TCP_WND && !pcb->snd_queuelen &&
+           !(pcb->flags & (TF_RXCLOSED | TF_FIN | TF_CLOSEPEND));
+}
+
+int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
+                          const aa_endpoint_address *address, aa_link link,
+                          aa_lwip_stream_check check, void *ctx, BIO **bio) {
+    LWIP_ASSERT_CORE_LOCKED();
+    if (bio) *bio = NULL;
+    if (!s || s->status != AA_LWIP_STREAM_IDLE || s->busy) return AA_LWIP_STREAM_ARGUMENT;
+    if (!pcb || !address || !check || !bio || !address->port || !link.scope_id ||
+        !link.generation || link.scope_id != address->scope_id)
+        return s->status = AA_LWIP_STREAM_ARGUMENT;
+    if (!matches(pcb, address)) return s->status = AA_LWIP_STREAM_MISMATCH;
+
+    s->netif = netif_get_by_index((u8_t)link.scope_id); // equals a zone, so it fits
+    s->link = link;
+    s->check = check;
+    s->ctx = ctx;
+    int same, status = ask(s, &same);
+    if (s->status == AA_LWIP_STREAM_CANCELLED) return s->status; // check tried to close
+    if (status != AA_LWIP_STREAM_OPEN) return s->status = status;
+    const BIO_METHOD *method = bio_method();
+    BIO *b = method ? BIO_new(method) : NULL;
+    if (!b) return s->status = AA_LWIP_STREAM_MEMORY;
+
+    BIO_set_data(b, s);
+    BIO_set_shutdown(b, BIO_NOCLOSE);
+    BIO_set_init(b, 1);
+    s->bio = b;
+    s->pcb = pcb;
+    s->error = 0;
+    s->stalled = s->eof = 0;
+    s->head = s->used = 0;
+    tcp_bind_netif(pcb, NULL);
+    tcp_arg(pcb, s);
+    tcp_recv(pcb, on_recv);
+    tcp_sent(pcb, on_sent);
+    tcp_err(pcb, on_error);
+    tcp_poll(pcb, on_poll, 1);
+    *bio = b;
+    return s->status = AA_LWIP_STREAM_OPEN;
+}
+
+int aa_lwip_stream_ready(aa_lwip_stream *s, int writable) {
+    LWIP_ASSERT_CORE_LOCKED();
+    if (!usable(s) || !s->pcb) return 1;
+    return writable ? has_room(s) : s->used || s->eof;
+}
+
+int aa_lwip_stream_close(aa_lwip_stream *s) {
+    LWIP_ASSERT_CORE_LOCKED();
+    if (!s) return 0;
+    if (inside(s)) {
+        // IDLE is during attach.
+        if (s->status >= AA_LWIP_STREAM_IDLE || s->status == AA_LWIP_STREAM_RESET)
+            s->status = AA_LWIP_STREAM_CANCELLED;
+        return -1;
+    }
+    int same = 0;
+    if (s->pcb) ask(s, &same); // only whether a RST may be sent
+    drop(s, same);
+    if (s->bio) BIO_set_data(s->bio, NULL);
+    s->bio = NULL;
+    if (s->status == AA_LWIP_STREAM_OPEN) s->status = AA_LWIP_STREAM_CLOSED;
+    return 0;
+}
