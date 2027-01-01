@@ -1,0 +1,150 @@
+#include "send_photo.h"
+#include <string.h>
+
+typedef struct {
+    const aa_send_request *req;
+    aa_send_stop stop; // first reason to give up that a callback gave
+    aa_tls_reply *early; // only during /Upload
+    aa_reply *reply;
+} control;
+
+static int give_up(control *c, int answer) {
+    if (answer && !c->stop)
+        c->stop = answer == AA_SEND_TIMEOUT || answer == AA_SEND_CANCELLED ?
+                  (aa_send_stop)answer : AA_SEND_WAIT_FAILED;
+    return c->stop != AA_SEND_GO;
+}
+
+static int stopped(control *c) {
+    return give_up(c, c->req->check(c->req->ctx));
+}
+
+static int paused(control *c, int writable) {
+    return give_up(c, c->req->wait(c->req->ctx, writable));
+}
+
+// aa_tls_wait for all three requests.
+static int write_wait(void *ctx, int writable) {
+    control *c = ctx;
+    int no = paused(c, writable) || stopped(c);
+    if (c->early) {
+        aa_tls_reply_status s = aa_tls_reply_read(c->early, c->reply);
+        // Rejected, closed or broken. There is no point in writing on.
+        if (s != AA_TLS_REPLY_WANT_READ && s != AA_TLS_REPLY_WANT_WRITE) no = 1;
+    }
+    return no;
+}
+
+static aa_tls_discover_status read_discover(control *c, aa_tls_discover *d) {
+    for (;;) {
+        // stop says whether it was the deadline or the user.
+        if (stopped(c)) return aa_tls_discover_cancel(d);
+        aa_tls_discover_status s = aa_tls_discover_read(d);
+        if (s == AA_TLS_DISCOVER_MORE) continue;
+        if (s != AA_TLS_DISCOVER_WANT_READ && s != AA_TLS_DISCOVER_WANT_WRITE) return s;
+        if (paused(c, s == AA_TLS_DISCOVER_WANT_WRITE)) return aa_tls_discover_cancel(d);
+    }
+}
+
+static aa_tls_offer_status read_offer(control *c, aa_tls_offer *o) {
+    for (;;) {
+        if (stopped(c)) return aa_tls_offer_cancel(o);
+        aa_tls_offer_status s = aa_tls_offer_read(o);
+        if (s == AA_TLS_OFFER_MORE) continue;
+        if (s != AA_TLS_OFFER_WANT_READ && s != AA_TLS_OFFER_WANT_WRITE) return s;
+        if (paused(c, s == AA_TLS_OFFER_WANT_WRITE)) return aa_tls_offer_cancel(o);
+    }
+}
+
+static void read_reply(control *c, aa_tls_reply *r, aa_reply *reply) {
+    for (;;) {
+        // An early reply may have settled it when the last byte was written.
+        if (reply->outcome == AA_REPLY_WAITING && stopped(c)) break;
+        aa_tls_reply_status s = aa_tls_reply_read(r, reply);
+        if (s != AA_TLS_REPLY_WANT_READ && s != AA_TLS_REPLY_WANT_WRITE) return;
+        if (paused(c, s == AA_TLS_REPLY_WANT_WRITE)) break;
+    }
+    aa_tls_reply_timeout(r, reply); // delivery unknown, also on cancel
+}
+
+static void upload(control *c, aa_photo_transfer *t, aa_send_result *out) {
+    const aa_send_request *q = c->req;
+    aa_session session;
+    aa_tls_writer writer;
+    aa_tls_reply r;
+    // The last moment at which giving up certainly sends nothing.
+    if (stopped(c) || !aa_tls_session(q->ssl, q->peer, q->host, &session) ||
+        !aa_tls_writer_init(&writer, q->ssl, q->peer, &session) ||
+        !aa_tls_writer_set_wait(&writer, write_wait, c) ||
+        !aa_tls_reply_open(&r, q->ssl, q->peer, &session)) {
+        aa_photo_transfer_abort(t);
+        return;
+    }
+    c->early = &r;
+    c->reply = &t->reply;
+    int rc = aa_tls_photo_send(t, &writer, q->pseudonym, q->push_token);
+    c->early = NULL;
+    if (rc != AA_PB_OK && rc != AA_PB_TRANSFER) return; // refused before any byte
+    out->stage = rc == AA_PB_OK ? AA_SEND_AT_REPLY : AA_SEND_AT_UPLOAD;
+    if (rc == AA_PB_OK) read_reply(c, &r, &t->reply);
+    out->http_status = t->reply.http_status;
+    out->tls_status = r.status;
+    // Not read again after a failed write, so WANT_* can remain from the last wait.
+    if (r.status == AA_TLS_REPLY_WANT_READ || r.status == AA_TLS_REPLY_WANT_WRITE)
+        out->tls_status = 0;
+    out->tls_error = r.tls_error;
+    out->system_error = r.system_error;
+    out->outcome = t->reply.outcome == AA_REPLY_ACKNOWLEDGED ? AA_SEND_ACKNOWLEDGED :
+                   t->reply.outcome == AA_REPLY_REJECTED ? AA_SEND_REJECTED : AA_SEND_UNKNOWN;
+}
+
+static void run(control *c, aa_send_work *w, aa_send_result *out) {
+    const aa_send_request *q = c->req;
+    aa_tls_discover d;
+    aa_tls_offer o;
+
+    if (stopped(c)) return;
+    // Before anything is written, so that a failure here is known to be AT_START.
+    aa_session session;
+    if (!aa_tls_session(q->ssl, q->peer, q->host, &session) || SSL_pending(q->ssl)) return;
+    out->stage = AA_SEND_AT_DISCOVER;
+    if (!aa_tls_discover_start(&d, &w->negotiation, q->ssl, q->peer, q->host,
+                               write_wait, c)) return;
+    out->tls_status = read_discover(c, &d);
+    out->http_status = w->negotiation.http_status;
+    out->tls_error = d.tls_error;
+    out->system_error = d.system_error;
+    if (out->tls_status == AA_TLS_DISCOVER_REFUSED) out->outcome = AA_SEND_REFUSED;
+    if (out->tls_status != AA_TLS_DISCOVER_DISCOVERED || stopped(c)) return;
+
+    out->stage = AA_SEND_AT_ASK;
+    out->http_status = out->tls_status = 0;
+    if (!aa_tls_offer_start(&o, &w->transfer, &w->negotiation, q->snapshot, q->offer,
+                            w->request, sizeof w->request, q->ssl, q->peer, q->host,
+                            write_wait, c)) return;
+    out->tls_status = read_offer(c, &o);
+    out->http_status = w->transfer.negotiation.http_status;
+    out->tls_error = o.tls_error;
+    out->system_error = o.system_error;
+    if (out->tls_status == AA_TLS_OFFER_REFUSED) out->outcome = AA_SEND_REFUSED;
+    if (out->tls_status == AA_TLS_OFFER_ACCEPTED) upload(c, &w->transfer, out);
+}
+
+aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
+    aa_send_result out = {0};
+    if (!req || !work || !req->ssl || !req->peer || !req->host || !req->snapshot ||
+        !req->offer || !req->wait || !req->check) {
+        out.stop = AA_SEND_ARGUMENT;
+        return out;
+    }
+    control c = {.req = req};
+    memset(&work->transfer, 0, sizeof work->transfer);
+    aa_negotiation_init(&work->negotiation);
+    run(&c, work, &out);
+    // An answer that settled the matter counts, even if a callback gave up as well.
+    if (out.outcome == AA_SEND_NOT_SENT || out.outcome == AA_SEND_UNKNOWN)
+        out.stop = c.stop ? c.stop : AA_SEND_FAILED;
+    if (out.stage != AA_SEND_AT_START && out.outcome != AA_SEND_ACKNOWLEDGED)
+        SSL_set_shutdown(req->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+    return out;
+}

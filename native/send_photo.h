@@ -1,0 +1,124 @@
+#ifndef AIRALPHA_SEND_PHOTO_H
+#define AIRALPHA_SEND_PHOTO_H
+#include "snapshot.h"
+#include "tls_discover.h"
+#include "tls_offer.h"
+#include "tls_photo.h"
+#include "tls_reply.h"
+
+// Sends one JPEG to one receiver over one connection that is already verified:
+// /Discover, /Ask, /Upload and the final reply, in that order, each at most once.
+// Blocks in the caller's wait callback. Opens no connection, has no clock and
+// allocates nothing itself.
+//
+//   aa_tls_client_handshake    until READY, or an equivalent verified connection
+//   aa_snapshot_take
+//   aa_send_photo              once per connection
+//   aa_tls_client_free         for connections created by aa_tls_client_new
+//   close the borrowed socket in the caller
+//
+// The receiver is chosen by req->peer before the call. There is no stop between
+// /Discover and /Ask, and the receiver's name is not checked against anything.
+//
+// NO AUTOMATIC RETRY. Nothing is sent twice here, and no outcome permits the caller
+// to call again without asking the user. After AA_SEND_UNKNOWN the photo may already
+// be on the receiver. A new attempt needs a new connection and a new transfer_id.
+
+typedef enum {
+    AA_SEND_NOT_SENT = 0,  // no byte of /Upload was written. The receiver may have
+                           // got /Discover and /Ask, and may still show a prompt
+    AA_SEND_REFUSED,       // as NOT_SENT. /Discover or /Ask was answered with
+                           // another status than 200, see http_status
+    AA_SEND_UNKNOWN,       // /Upload was started and its result is not known
+    AA_SEND_REJECTED,      // complete 3xx, 4xx or 5xx to /Upload, possibly before
+                           // all of it was written. Not proof that nothing was kept
+    AA_SEND_ACKNOWLEDGED   // all written and a complete 200 received. Not proof that
+                           // the photo was saved
+} aa_send_outcome;
+
+// How far it got.
+typedef enum {
+    AA_SEND_AT_START = 0, // nothing was written
+    AA_SEND_AT_DISCOVER,
+    AA_SEND_AT_ASK,
+    AA_SEND_AT_UPLOAD,    // the request was not completely written
+    AA_SEND_AT_REPLY      // it was, the final reply was being read
+} aa_send_stage;
+
+// Why it stopped there. The first three are also what the callbacks return.
+typedef enum {
+    AA_SEND_GO = 0,       // result: the receiver answered. Callback: go on
+    AA_SEND_TIMEOUT,      // the deadline passed
+    AA_SEND_CANCELLED,    // the user cancelled
+    AA_SEND_WAIT_FAILED,  // a callback returned anything else
+    AA_SEND_ARGUMENT,     // NULL argument, nothing was done
+    AA_SEND_FAILED        // connection not verified, offer, snapshot or ID not
+                          // usable, write failed, or bad or missing reply
+} aa_send_stop;
+
+typedef struct {
+    aa_send_outcome outcome; // decide by this one, the rest is diagnostic
+    aa_send_stage stage;
+    aa_send_stop stop;
+    int http_status; // final status seen at this stage, 0 if none. May be 200 while
+                     // the outcome is AA_SEND_UNKNOWN
+    int tls_status;  // aa_tls_discover_status, aa_tls_offer_status or, for the last
+                     // two stages, aa_tls_reply_status. 0 if it gave none. After a
+                     // callback gave up it is CANCELLED, or TIMEOUT for the reply,
+                     // whatever the reason: see stop
+    unsigned long tls_error; // as in those modules
+    int system_error;
+} aa_send_result;
+
+// All pointers are borrowed until aa_send_photo returns, and then no longer used.
+// Everything must stay unchanged until then, above all the RAM behind snapshot->data.
+typedef struct {
+    // Verified client connection with no unread data, see tls_session.h. Its
+    // transport must be non-blocking, or reading can block past any deadline.
+    // Ignore SIGPIPE.
+    SSL *ssl;
+    const char *peer, *host;     // as for aa_tls_session
+    const aa_snapshot *snapshot; // the selected photo
+    const aa_offer *offer;       // basename and file_size are ignored, they come
+                                 // from snapshot. New random transfer_id every time
+    const char *pseudonym, *push_token; // optional, see aa_upload_ids
+
+    // Both callbacks are required and return an aa_send_stop: AA_SEND_GO,
+    // AA_SEND_TIMEOUT or AA_SEND_CANCELLED. They must not use ssl, the aa_send_work
+    // or anything above, nor call aa_send_photo with the same objects.
+    //
+    // wait blocks until the transport is writable, or readable if writable is 0, and
+    // must itself end at the deadline or on cancel. Use one absolute deadline for
+    // the whole call. Never return AA_SEND_GO without readiness, or this spins.
+    int (*wait)(void *ctx, int writable);
+    // Same answer at once, without blocking. Called before each request, before each
+    // read and after each wait. While the transport takes data without blocking,
+    // nothing is called, so a cancel can go unnoticed until the request is written.
+    int (*check)(void *ctx);
+    void *ctx;
+} aa_send_request;
+
+// Scratch space, about 110 KiB, so not for a small stack. Contents are private and
+// need no initialisation. One per call in progress. Must not overlap the snapshot
+// RAM or anything in the request. Holds no pointer into the snapshot RAM after the
+// return, but does keep the offer's text and preview: wipe it if that matters.
+typedef struct {
+    aa_negotiation negotiation;
+    aa_photo_transfer transfer;
+    uint8_t request[AA_ASK_MAX + AA_ICON_MAX];
+} aa_send_work;
+
+// Consent, upload and reply are all tied to the one connection, which is verified
+// again at each step by the modules above. A cancel or deadline noticed after the
+// receiver accepted, but before /Upload, still sends no photo byte.
+//
+// During /Upload every wait is followed by one read that does not block, also when
+// the wait gave up, so an early rejection stops the upload and is reported.
+//
+// Never frees ssl or closes its transport. Unless the outcome is ACKNOWLEDGED, or
+// stage is AA_SEND_AT_START, ssl is marked as shut down: all aa_tls_* functions refuse
+// it and SSL_shutdown sends nothing, so no later request can read a late reply.
+// Only free it then. At AA_SEND_AT_START it may be unmarked, but free it too.
+// Clears this thread's OpenSSL error queue.
+aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work);
+#endif
