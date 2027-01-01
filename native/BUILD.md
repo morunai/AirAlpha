@@ -26,3 +26,41 @@ need is not provided. musl, Bionic and 32-bit targets are not supported.
 These checks cannot tell whether the inputs match a particular camera. The
 result is a static library. It is not linked, run or a camera executable.
 After a failed run, ignore any library left by an earlier successful one.
+
+## Reference shared library
+
+`link_reference.py` is opt-in and separate from `make`. It links the 15 objects
+from `make tls-aarch64` with static OpenSSL into a generic AArch64 glibc shared
+library. This shows that the link closes against an older glibc. It needs
+Python 3.9 or later and takes only existing files:
+
+```sh
+python3 native/link_reference.py \
+    --lld /abs/rust-lld \
+    --objects /abs/out/tls-aarch64 \
+    --openssl-lib /abs/openssl/lib \
+    --glibc-runtime /abs/glibc/lib \
+    --glibc-dev /abs/glibc/usr/lib \
+    --gcc-lib /abs/gcc/lib \
+    --max-glibc 2.24 \
+    --out /abs/new-directory
+```
+
+| Input | Must contain |
+| --- | --- |
+| `--objects` | The 15 `.o` files, built with headers from the same OpenSSL release |
+| `--openssl-lib` | `libssl.a` and `libcrypto.a`, position-independent |
+| `--glibc-runtime` | `libc`, `libpthread`, `libdl`, `libm` and the loader, named `libc.so.6` or `libc-2.N.so` and so on |
+| `--glibc-dev` | `crti.o`, `crtn.o`, `libc_nonshared.a`, and `libpthread_nonshared.a` if the release has it |
+| `--gcc-lib` | `crtbeginS.o`, `crtendS.o` and `libgcc.a` with the AArch64 outline atomics (GCC 10 or later) |
+
+Directories may be the same. `--out` must not exist. A version script exports
+only `aa_*`, reducing the risk of symbol collisions with other OpenSSL builds.
+The script fails on unresolved strong symbols, text relocations, missing RELRO,
+BIND_NOW or non-executable stack, any other export or dependency, or a glibc
+symbol version above `--max-glibc`. A library that fails these checks keeps the
+suffix `.unchecked`.
+
+The result has not been loaded or run. It has no camera entry point, and passing
+does not show that it works on any particular device. The script does not check
+that the objects and OpenSSL come from the same release.
