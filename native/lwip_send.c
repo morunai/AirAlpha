@@ -1,7 +1,11 @@
 #include "lwip_send.h"
 #include "tls_client.h"
+#include "lwip/sys.h"
 #include <openssl/err.h>
 #include <string.h>
+
+enum { END_MS = 2000, // for the polite end of a connection
+       LATE_MS = 500 }; // of that, for the peer's own end once it has acknowledged ours
 
 typedef struct {
     aa_lwip_send_request s;
@@ -92,6 +96,22 @@ static void release(run *r) {
     aa_lwip_stream_close(&r->w->stream);
 }
 
+// close_notify and FIN after a complete reply, for release to follow. Nothing here changes
+// what was achieved. Everything was acknowledged or has room, so one try for close_notify.
+static void finish(run *r) {
+    SSL_set_shutdown(r->ssl, SSL_RECEIVED_SHUTDOWN); // send_photo.h marks the first one
+    SSL_shutdown(r->ssl);
+    ERR_clear_error();
+    uint32_t start = sys_now(), limit = END_MS;
+    int state, acknowledged = 0;
+    while ((state = aa_lwip_stream_finish(&r->w->stream)) != AA_LWIP_STREAM_FINISHED) {
+        uint32_t spent = sys_now() - start;
+        if (state == AA_LWIP_STREAM_ACKNOWLEDGED && !acknowledged++)
+            limit = spent + LATE_MS < limit ? spent + LATE_MS : limit;
+        if (spent >= limit || paused(r)) break;
+    }
+}
+
 static int handshake(run *r) {
     for (int writable = 1;;) {
         int status = selected(r);
@@ -157,8 +177,9 @@ static int send_confirm(void *ctx, const aa_send_receiver_hint *hint) {
 
 static int send_connect(void *ctx, SSL **ssl) {
     run *r = ctx;
+    finish(r);
     release(r);
-    if (connect_tls(r)) return r->stop;
+    if (r->stop || connect_tls(r)) return r->stop;
     *ssl = r->ssl;
     return AA_SEND_GO;
 }
@@ -189,6 +210,7 @@ aa_lwip_send_result aa_lwip_send(const aa_lwip_send_request *s, aa_lwip_send_wor
         // It cannot tell a lost link from a callback that failed.
         if (out.send.stop == AA_SEND_WAIT_FAILED) out.send.stop = r.stop;
     }
+    if (out.send.outcome == AA_SEND_ACKNOWLEDGED) finish(&r);
     const int status = work->stream.status;
     if (out.send.stop && status < 0 && status != AA_LWIP_STREAM_CLOSED)
         fail(&r, status, work->stream.error);

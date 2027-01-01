@@ -52,6 +52,15 @@
 #define TCP_OOSEQ_MAX_PBUFS 16     // leaves the other half of the pool for other packets
 #define LWIP_TCP_KEEPALIVE 0
 
+// For a radio that loses frames. lwIP counts a retransmission timeout in ticks of twice this
+// and never goes below 3, which was 1.5 s with its default of 250 and is now 300 ms. An
+// AWDL phone can be away for longer, which then costs some repeated segments. This is also
+// how long an ACK is delayed. While there is a connection the owner wakes up as often.
+#define TCP_TMR_INTERVAL 50
+// Of the first SYN, in ms, and it does not grow. Gives up after about 20 s, as before.
+#define LWIP_TCP_RTO_TIME 1500
+#define TCP_SYNMAXRTX 12
+
 // Static memory only. A full pool fails that one operation.
 #define MEM_ALIGNMENT 8
 #define MEM_SIZE (128 * 1024)

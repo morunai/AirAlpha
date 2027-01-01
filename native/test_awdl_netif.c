@@ -2,8 +2,9 @@
 // Two processes, as lwIP has global state, and a virtual clock: nothing waits. The parent is
 // the camera and also the air. The child is a stand-in for a phone: another Owly node and
 // lwIP, so this cannot show that a real phone accepts any of it. The two have different
-// clocks that drift by 20 ppm, the air is shared and loses 5 % of all frames, and the child
-// announces and uses only slots 0 to 7.
+// clocks that drift by 20 ppm, the air is shared and loses 5 % of all frames, each by itself
+// and not in bursts, and the child announces and uses only slots 0 to 7.
+// test_awdl_send.c includes this file for the two nodes and the air.
 #include "awdl_netif.h"
 #include "link_search.h"
 #include "lwip_mdns.h"
@@ -22,12 +23,13 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s line %d at %llu us: %s\n", \
     child ? "child" : "parent", __LINE__, (unsigned long long)t_air, #x); exit(1); } } while (0)
 enum { SECOND = 1000000, TU = 1024, SLOT = 64 * TU, PORT = 8770,
-       ACTION = 0xd0, DATA = 0x08, MAC = 24, AWDL = 16, OFF_FROM = 8 /* slot */ };
+       ACTION = 0xd0, DATA = 0x08, MAC = 24, AWDL = 16 };
 
 static aa_awdl_config CAMERA = {{2, 0, 0, 0, 0, 1}, 44, 0, 0, 0, "camera"};
 static const aa_awdl_config PHONE = {{2, 0x77, 0, 0, 0, 9}, 44, 0, 0, 0, "phone"};
 
 static int child;
+static int off_from = 8;         // the first slot in which the phone is away
 static uint64_t t_air;           // the time of the simulation
 static aa_awdl_netif nif;
 static unsigned ups, downs;      // peer callbacks
@@ -125,7 +127,7 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     tcp_recv(pcb, on_upload);
     return ERR_OK;
 }
-static void phone_start(void) {
+static void phone_start(tcp_accept_fn accept) {
     responder = udp_new();
     CHECK(responder && udp_bind(responder, IP6_ADDR_ANY, 5353) == ERR_OK);
     udp_recv(responder, on_query, NULL);
@@ -134,7 +136,7 @@ static void phone_start(void) {
     CHECK(mld6_joingroup_netif(&nif.netif, ip_2_ip6(&group)) == ERR_OK);
     struct tcp_pcb *l = tcp_new_ip_type(IPADDR_TYPE_V6);
     CHECK(l && tcp_bind(l, IP6_ADDR_ANY, PORT) == ERR_OK && (l = tcp_listen(l)));
-    tcp_accept(l, on_accept);
+    tcp_accept(l, accept);
 }
 
 // The camera: finds the phone and sends to it.
@@ -208,6 +210,7 @@ static void camera_connect(uint32_t bytes) {
     ip6_addr_set_zone(ip_2_ip6(&to), (u8_t)search.link.scope_id);
     CHECK(tcp_connect(upload, &to, PORT, on_connected) == ERR_OK);
 }
+static void (*app)(void); // runs in each step
 static int found(void) { return search.peers.count == 1 && search.peers.peer[0].has_ipv6; }
 static void camera_app(void) {
     if (!mdns.pcb || found() || now(NULL) < next_query) return;
@@ -230,6 +233,8 @@ typedef struct {
     uint32_t got, airtime;
     unsigned ups, downs, queries;
     uint16_t length;
+    uint8_t no_ack;
+    uint64_t until;       // for the radio, in the time of the air
     uint8_t frame[AA_AWDL_FRAME_MAX];
 } reply;
 
@@ -247,14 +252,14 @@ static void start_side(void) {
 static int off_channel(void) {
     aa_awdl_status s;
     aa_awdl_get_status(nif.awdl, now(NULL), &s);
-    return child && s.slot >= OFF_FROM;
+    return child && s.slot >= off_from;
 }
 // Blanks the slots that the phone does not serve in the channel sequence it announces.
 static void hide_slots(uint8_t *f, size_t length) {
     for (size_t i = MAC + AWDL; i + 3 <= length; i += 3u + f[i + 1] + 256u * f[i + 2])
         if (f[i] == 18) {
             CHECK(f[i + 4] == 3 && f[i + 1] >= 38);
-            memset(f + i + 9 + 2 * OFF_FROM, 0, 2 * (16 - OFF_FROM));
+            memset(f + i + 9 + 2 * off_from, 0, 2 * (16 - off_from));
             return;
         }
     CHECK(f[MAC + 6] == 0); // only PSFs may leave it out
@@ -270,7 +275,7 @@ static void step(const request *q, reply *r) {
     if (nif.awdl && now(NULL) >= aa_awdl_netif_deadline(&nif))
         CHECK(aa_awdl_netif_tick(&nif) == AA_AWDL_OK);
     sys_check_timeouts();
-    if (!child) camera_app();
+    if (app) app();
 
     aa_awdl_frame f;
     if (q->may_send && aa_awdl_netif_take_frame(&nif, &f)) {
@@ -284,6 +289,8 @@ static void step(const request *q, reply *r) {
         if (now(NULL) + airtime <= f.until) {
             r->length = (uint16_t)f.length;
             r->airtime = airtime;
+            r->no_ack = f.no_ack || (f.to[0] & 1);
+            r->until = air_at(f.until);
             memcpy(r->frame, f.data, f.length);
             if (child && f.data[0] == ACTION) hide_slots(r->frame, f.length);
         } else r->airtime = 1; // too late, so the radio dropped it
@@ -312,7 +319,7 @@ _Noreturn static void child_main(void) {
     child = 1;
     start_side();
     CHECK(aa_awdl_netif_link_up(&nif) == AA_AWDL_OK);
-    phone_start();
+    phone_start(on_accept);
     while (all(0, &q, sizeof q)) {
         step(&q, &r);
         if (!all(1, &r, sizeof r)) break;
@@ -323,13 +330,21 @@ _Noreturn static void child_main(void) {
 // The air.
 
 static reply last[2];            // [1] is the child
+static int phone_gone;           // silent and deaf
 static int wants[2] = {1, 1}, turn;
+static unsigned camera_woke;     // by a timer or a frame
 static uint32_t loss = 50;        // of 1000 frames
+static int retries = 7;          // of the radio, for a frame that wants an ACK
+static uint64_t repeated;
 static uint64_t frames[2], lost, in_air; // in_air: when the frame on the air ends. 0 if none
 static uint64_t old_port_frames, off_slot;
 static uint16_t old_port;
 static uint8_t flying[AA_AWDL_FRAME_MAX];
 static uint16_t flying_length;
+static uint32_t flying_time;
+static uint64_t flying_until;
+static int flying_to;
+static int tries;                // left for that frame
 static uint32_t worst_phase;     // microseconds, once in sync
 
 static uint32_t phase_error(void) {
@@ -342,6 +357,12 @@ static void offer(int side, uint64_t t, const uint8_t *frame, uint16_t length, i
     static request q;
     q.t = t; q.length = length; q.may_send = (uint8_t)may_send;
     if (length) memcpy(q.frame, frame, length);
+    camera_woke += !side && !may_send;
+    if (side && phone_gone) {
+        last[1].deadline = UINT64_MAX;
+        wants[1] = 0;
+        return;
+    }
     if (side) CHECK(all(1, &q, sizeof q) && all(0, &last[1], sizeof last[1]));
     else step(&q, &last[0]);
     const reply *r = &last[side];
@@ -349,8 +370,10 @@ static void offer(int side, uint64_t t, const uint8_t *frame, uint16_t length, i
     if (!r->length) return;
     CHECK(!in_air);
     memcpy(flying, r->frame, flying_length = r->length);
-    in_air = t + r->airtime;
-    turn = !side;
+    in_air = t + (flying_time = r->airtime);
+    flying_until = r->until;
+    tries = r->no_ack ? 0 : retries;
+    turn = flying_to = !side;
     ++frames[side];
     if (!side && flying[0] == DATA && flying[MAC + AWDL + 6] == 6) {
         const uint8_t *tcp = flying + MAC + AWDL + 40;
@@ -371,10 +394,16 @@ static int run(uint64_t duration, int (*done)(void)) {
             offer(side, t, NULL, 0, 0);
         } else {
             t = LWIP_MAX(in_air, t);
-            int to = turn;
+            int to = flying_to;
             in_air = 0;
-            if (rnd() % 1000 < loss) ++lost;
-            else offer(to, t, flying, flying_length, 0);
+            if (rnd() % 1000 < loss) {
+                ++lost;
+                uint64_t again = t + 50 + rnd() % 150 + flying_time; // no ACK, then backoff
+                if (tries-- > 0 && again <= flying_until) {
+                    in_air = again;
+                    ++repeated;
+                }
+            } else offer(to, t, flying, flying_length, 0);
         }
     }
     t_air = t;
@@ -492,7 +521,7 @@ static void case_edges(void) {
     CHECK(!aa_awdl_create(NULL, 0) && !aa_awdl_create(&c, UINT64_MAX));
     c.mac[0] = 3; CHECK(!aa_awdl_create(&c, 0)); c = CAMERA;
     c.channel = 36; CHECK(!aa_awdl_create(&c, 0)); c = CAMERA;
-    c.shared = 2; CHECK(!aa_awdl_create(&c, 0)); c = CAMERA;
+    c.shared = 3; CHECK(!aa_awdl_create(&c, 0)); c = CAMERA;
     c.name[0] = (char)0xff; CHECK(!aa_awdl_create(&c, 0));
     memset(c.name, 'x', sizeof c.name); CHECK(!aa_awdl_create(&c, 0));
     aa_awdl_destroy(NULL);
@@ -626,6 +655,7 @@ int main(int argc, char **argv) {
     close(fd[!!pid]);
     if (!pid) child_main();
     start_side();
+    app = camera_app;
     if (!strcmp(argv[1], "transfer") || CAMERA.shared) case_transfer();
     else if (!strcmp(argv[1], "linkloss")) case_linkloss();
     else return 2;

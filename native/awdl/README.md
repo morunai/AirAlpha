@@ -9,6 +9,7 @@ callers, and `../awdl_netif.h` connects it to lwIP.
 ```sh
 cargo build --locked --release --target aarch64-unknown-linux-gnu --target-dir /abs/out
 python3 native/test_awdl_netif.py --lwip-root /abs/lwip --owly-root /abs/owly-clone
+python3 native/test_awdl_send.py --lwip-root /abs/lwip --owly-root /abs/owly-clone
 ```
 
 The first line needs that Rust target (`rustup target add`). The result links against glibc
@@ -33,5 +34,24 @@ The first line needs that Rust target (`rustup target add`). The result links ag
   which delay and jitter together must not use up. No deep driver queue, no power save.
 - **Aggregates.** Received A-MSDUs are longer than `AA_AWDL_FRAME_MAX`. Set `accept_addba`
   only if the radio reorders A-MPDUs and sends Block ACKs for this address.
-- **Retries.** With `shared` 0 unicast is marked `no_ack`, so it is sent once. lwIP recovers
-  badly from loss, see the output of the test with a loss rate: `plain transfer 20`.
+- **Retries.** With `shared` 0 each unicast frame is sent once. Set it to 2 if the radio
+  waits for the phone's ACK and repeats the frame a few times by itself. It must then stop
+  at `until`, as a frame repeated after the phone has left holds up all others.
+- **Turns.** Take few frames at a time and handle received ones in between, or the ACKs of
+  the phone come late.
+
+## Loss
+
+Simulated MB/s of `/Upload` at 12 Mbit/s for a 3 MB photo, mean of five runs, with the phone
+there in 15 or 8 of 16 slots. Each frame is lost by itself, in both directions. Real losses
+come in bursts, which are worse for the retries of a radio than this shows.
+
+| Lost frames | 0 % | 1 % | 2 % | 3 % | 5 % | 10 % |
+| --- | --- | --- | --- | --- | --- | --- |
+| `shared` 0, 15 slots | 1.05 | 1.02 | 0.99 | 0.88 | 0.63 | 0.24 |
+| `shared` 0, 8 slots | 0.55 | 0.54 | 0.53 | 0.45 | 0.37 | 0.13 |
+| `shared` 2, 15 slots | 1.05 | 1.04 | 1.04 | 1.02 | 1.02 | 0.95 |
+| `shared` 2, 8 slots | 0.55 | 0.55 | 0.53 | 0.52 | 0.52 | 0.49 |
+
+The first two rows need the timers of `lwip_port/lwipopts.h` and the repeats of
+`lwip_stream.h`. With lwIP's defaults they were 0.23 and 0.15 at 2 %.

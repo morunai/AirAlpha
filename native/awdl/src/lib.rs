@@ -198,7 +198,7 @@ pub unsafe extern "C" fn aa_awdl_create(config: *const CConfig, now: u64) -> *mu
     if mac.is_multicast()
         || mac == MacAddr::default()
         || !Channel::SOCIAL.contains(&channel)
-        || c.shared > 1
+        || c.shared > 2
         || c.accept_addba > 1
         || now > TIME_MAX
     {
@@ -208,6 +208,9 @@ pub unsafe extern "C" fn aa_awdl_create(config: *const CConfig, now: u64) -> *mu
     let mut cfg = Config::new(mac, name, RadioConstraints { channel, presence });
     cfg.rssi_threshold = (c.rssi_min != 0).then_some(c.rssi_min);
     cfg.accept_addba = c.accept_addba == 1;
+    if c.shared == 2 {
+        cfg.no_ack = false;
+    }
     Box::into_raw(Box::new(Awdl {
         node: Node::new(cfg, Time(now)),
         last: now,

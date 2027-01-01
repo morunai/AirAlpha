@@ -27,6 +27,7 @@ static const char found[] =
 
 // ---- The receiver ----
 
+#define BIT(x) (1 << (x))
 enum { KNOWN, UNKNOWN, CHANGES, CHANGES_UNKNOWN }; // its certificate
 typedef struct {
     struct { const char *p; size_t n; } reply[REQUESTS]; // NULL: none
@@ -34,23 +35,26 @@ typedef struct {
     int closes;         // ends the first connection after its reply, as far as it can
     int once;           // takes no second connection
     size_t early;       // answers /Upload after that many bytes, if set
+    int stays;          // does not end after the sender has
 } script;
 enum { ACCEPTS = 1, STRANGER, CHANGED, STRANGER_CHANGED, CLOSES, REFUSES_DISCOVER, DECLINES,
-       SILENT, REJECTS, ONCE };
+       SILENT, REJECTS, ONCE, STAYS };
 #define ALL {SAY(found), SAY(OK200), SAY(OK200)}
 static const script scripts[] = {
-    [ACCEPTS] = {ALL, KNOWN, 0, 0, 0}, [STRANGER] = {ALL, UNKNOWN, 0, 0, 0},
-    [CHANGED] = {ALL, CHANGES, 0, 0, 0}, [STRANGER_CHANGED] = {ALL, CHANGES_UNKNOWN, 0, 0, 0},
-    [CLOSES] = {ALL, KNOWN, 1, 0, 0},
-    [REFUSES_DISCOVER] = {{SAY(NO406)}, KNOWN, 0, 0, 0},
-    [DECLINES] = {{SAY(found), SAY(NO406)}, KNOWN, 0, 0, 0},
-    [SILENT] = {{SAY(found)}, KNOWN, 0, 0, 0},
-    [REJECTS] = {{SAY(found), SAY(OK200), SAY(NO413)}, KNOWN, 0, 0, 20000},
-    [ONCE] = {ALL, KNOWN, 0, 1, 0}};
+    [ACCEPTS] = {ALL, KNOWN, 0, 0, 0, 0}, [STRANGER] = {ALL, UNKNOWN, 0, 0, 0, 0},
+    [CHANGED] = {ALL, CHANGES, 0, 0, 0, 0}, [STRANGER_CHANGED] = {ALL, CHANGES_UNKNOWN, 0, 0, 0, 0},
+    [CLOSES] = {ALL, KNOWN, 1, 0, 0, 0},
+    [REFUSES_DISCOVER] = {{SAY(NO406)}, KNOWN, 0, 0, 0, 0},
+    [DECLINES] = {{SAY(found), SAY(NO406)}, KNOWN, 0, 0, 0, 0},
+    [SILENT] = {{SAY(found)}, KNOWN, 0, 0, 0, 0},
+    [REJECTS] = {{SAY(found), SAY(OK200), SAY(NO413)}, KNOWN, 0, 0, 20000, 0},
+    [ONCE] = {ALL, KNOWN, 0, 1, 0, 0},
+    [STAYS] = {ALL, KNOWN, 0, 0, 0, 1}};
 
 typedef struct {
     int accepted, overlapped;     // connections, and those that came before the last had ended
     int secured;                  // completed handshakes
+    int ended[2];                 // how each connection ended for the receiver: NOTIFY, FIN, RST
     unsigned certificate[2];      // hash of what the sender showed on each, or 0
     size_t size[REQUESTS];
     int done[REQUESTS], on[REQUESTS]; // complete, and on which connection
@@ -65,7 +69,7 @@ static struct {
     const script *s;
     struct tcp_pcb *listener, *pcb;
     SSL *ssl;
-    int version, secured, request, closing;
+    int version, secured, request, closing, fin;
 } R;
 
 static int accept_any(int ok, X509_STORE_CTX *ctx) { (void)ok; (void)ctx; return 1; }
@@ -79,7 +83,11 @@ static void rx_drop(void) {
 
 static err_t rx_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
     (void)arg; (void)err;
-    if (!p) return ERR_OK;
+    if (!p) {
+        R.fin = 1;
+        seen->ended[seen->accepted - 1] |= BIT(FIN);
+        return ERR_OK;
+    }
     for (struct pbuf *q = p; q; q = q->next)
         CHECK(BIO_write(SSL_get_rbio(R.ssl), q->payload, q->len) == q->len);
     tcp_recved(pcb, p->tot_len);
@@ -87,12 +95,16 @@ static err_t rx_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
     return ERR_OK;
 }
 
-static void rx_error(void *arg, err_t err) { (void)arg; (void)err; R.pcb = NULL; }
+static void rx_error(void *arg, err_t err) {
+    (void)arg;
+    R.pcb = NULL;
+    if (err == ERR_RST) seen->ended[seen->accepted - 1] |= BIT(RST);
+}
 
 static err_t rx_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     (void)arg;
     CHECK(err == ERR_OK && seen->accepted < 2);
-    seen->overlapped += R.pcb != NULL;
+    seen->overlapped += R.pcb && !R.fin;
     rx_drop();
     int second = seen->accepted++, k = R.s->key == KNOWN ? 0 : R.s->key == UNKNOWN ? 2 :
         (R.s->key == CHANGES ? 0 : 2) + second;
@@ -109,7 +121,7 @@ static err_t rx_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     SSL_set_bio(R.ssl, r, w);
     SSL_set_accept_state(R.ssl);
     R.pcb = pcb;
-    R.secured = R.closing = 0;
+    R.secured = R.closing = R.fin = 0;
     tcp_recv(pcb, rx_recv);
     tcp_err(pcb, rx_error);
     return ERR_OK;
@@ -149,6 +161,11 @@ static void rx_work(void) {
         ++R.request;
         if (q == DISCOVER && R.s->closes) { SSL_shutdown(R.ssl); R.closing = 1; }
     }
+    unsigned char more;
+    while (R.request == REQUESTS && SSL_read(R.ssl, &more, 1) > 0); // up to the end
+    if (R.secured && SSL_get_shutdown(R.ssl) & SSL_RECEIVED_SHUTDOWN)
+        seen->ended[seen->accepted - 1] |= BIT(NOTIFY);
+    if (R.fin && !R.closing && !R.s->stays) { SSL_shutdown(R.ssl); R.closing = 1; }
     ERR_clear_error();
     char *bytes;
     long waiting;
@@ -206,7 +223,7 @@ static void receiver_main(int fd) {
 // ---- The sender ----
 
 enum { NO_EVENT, CANCEL, PUMP_CANCELS, DEADLINE, PUMP_FAILS, LINK_LOST, LINK_LOST_UNTOLD,
-       WITHDRAWN, RESELECTED, MORE_TIME, EVENTS };
+       WITHDRAWN, RESELECTED, MORE_TIME, GONE, EVENTS };
 
 typedef struct {
     // To set:
@@ -217,6 +234,7 @@ typedef struct {
     size_t at_bytes;        // once the receiver has that much of /Upload
     int at_question;        // or when confirm is called so often
     int asks, answer;       // confirm answers at that call. 0: at the third
+    int at_reply;           // or so many pumps after the receiver has answered /Upload, from 1
     uint32_t ms;            // until the deadline. 0: ten minutes
     size_t bytes;           // of the JPEG. 0: SMALL
     int lossy;
@@ -226,6 +244,7 @@ typedef struct {
     aa_endpoint e;
     aa_link_search search;
     uint64_t deadline;
+    uint32_t happened, returned; // when
 } sending;
 
 static uint8_t *jpeg, *original;
@@ -264,6 +283,7 @@ static int happen(sending *t) {
     int event = t->event;
     t->event = NO_EVENT;
     t->sent = tcp_out;
+    t->happened = now_ms;
     switch (event) {
     case CANCEL: t->cancel = 1; break;
     case PUMP_CANCELS: t->over = 2; return AA_SEND_CANCELLED;
@@ -276,6 +296,7 @@ static int happen(sending *t) {
             CHECK(aa_link_search_down(&t->search, netif_get_index(&net)) == AA_OK);
         t->out_of_reach = 1;
         break;
+    case GONE: drop_in = drop_out = 1; break; // the peer, without a word
     case WITHDRAWN: t->search.peers.count = 0; break;
     case MORE_TIME:
         CHECK(aa_endpoint_select(&t->e, &t->search.peers, 0, t->search.link, now_ms,
@@ -297,7 +318,7 @@ static int test_pump(void *ctx, uint64_t deadline) {
     CHECK(!t->over && !t->out_of_reach && deadline == t->deadline && now_ms < deadline);
     CHECK(++t->pumps < 200000);
     turn();
-    if (t->event && ((t->at && t->pumps == t->at) ||
+    if (t->event && ((t->at && t->pumps == t->at) || (t->at_reply && seen->done[UPLOAD] && !--t->at_reply) ||
                      (t->at_bytes && seen->size[UPLOAD] >= t->at_bytes))) return happen(t);
     return AA_SEND_GO;
 }
@@ -359,6 +380,7 @@ static aa_lwip_send_result play(sending *t) {
     lossy = t->lossy;
     aa_lwip_send_result r = aa_lwip_send(&s, work);
     lossy = 0;
+    t->returned = now_ms;
 
     // Everything was released: memory, connections, and nothing more is sent or called.
     CHECK(!tcp_active_pcbs && !tcp_bound_pcbs && !tcp_tw_pcbs && !ERR_peek_error());
@@ -411,11 +433,14 @@ static void save(const char *name, int request) {
     CHECK(f && fwrite(seen->got[request], 1, seen->size[request], f) == seen->size[request] && !fclose(f));
 }
 
+enum { POLITE = BIT(NOTIFY) | BIT(FIN) }; // and no RST
+
 static void photo(int version, int open, int bad_network) {
     sending t = {.script = open ? STRANGER : ACCEPTS, .version = version, .open = open,
                  .bytes = jpeg_size, .lossy = bad_network, .asks = 100};
     EXPECT(play(&t), AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 0);
     CHECK(t.asked == 100 && seen->secured == 2);
+    if (!bad_network) CHECK(seen->ended[0] == POLITE && seen->ended[1] == POLITE);
     // The same identity both times, and none for a receiver that is verified.
     CHECK(seen->certificate[0] == seen->certificate[1] && !seen->certificate[0] == !open);
     save("discover", DISCOVER);
@@ -498,6 +523,45 @@ static void case_answers(void) {
         sending once = {.script = ONCE, .version = versions[v]};
         EXPECT(play(&once), AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, AA_SEND_FAILED, AA_LWIP_STREAM_RESET);
         CHECK(seen->accepted == 1);
+    }
+}
+
+// How both connections end, whatever the receiver does with it.
+static void case_endings(void) {
+    for (int v = 0; v < 2; ++v) {
+        uint32_t took[2];
+        for (int i = 0; i < 2; ++i) {
+            sending t = {.script = i ? STAYS : ACCEPTS, .version = versions[v]};
+            uint32_t start = now_ms;
+            EXPECT(play(&t), AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 0);
+            took[i] = t.returned - start;
+            CHECK(seen->ended[0] == POLITE && seen->ended[1] == POLITE);
+        }
+        // A receiver that has acknowledged but keeps its side open is not waited for long.
+        CHECK(took[1] >= took[0] + 900 && took[1] <= took[0] + 1600);
+
+        // It vanishes after its last reply, which still counts.
+        sending gone = {.script = ACCEPTS, .version = versions[v], .event = GONE, .at_reply = 1};
+        EXPECT(play(&gone), AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 0);
+        CHECK(gone.returned - gone.happened >= 1900 && gone.returned - gone.happened <= 2300);
+        // Or after the yes, before the first connection has ended.
+        gone = (sending){.script = ACCEPTS, .version = versions[v], .event = GONE, .at_question = 3, .ms = 60000};
+        CHECK(play(&gone).send.outcome == AA_SEND_NOT_SENT && seen->accepted == 1);
+
+        // What ends the wait early does not change the success, and aborts.
+        for (int event = CANCEL; event <= LINK_LOST_UNTOLD; ++event) {
+            sending t = {.script = STAYS, .version = versions[v], .event = event, .at_reply = 2};
+            EXPECT(play(&t), AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 0);
+            CHECK(!t.event && (event == DEADLINE || t.returned - t.happened <= 60));
+            if (event >= LINK_LOST) CHECK(!(seen->ended[1] & BIT(RST)));
+        }
+        // Aborts are still aborts.
+        sending no = {.script = ACCEPTS, .version = versions[v], .answer = AA_SEND_CANCELLED};
+        play(&no);
+        CHECK(seen->ended[0] == BIT(RST));
+        sending declined = {.script = DECLINES, .version = versions[v]};
+        play(&declined);
+        CHECK(seen->ended[0] == POLITE && seen->ended[1] == BIT(RST));
     }
 }
 
@@ -684,6 +748,7 @@ static const struct { const char *name; void (*run)(void); } send_cases[] = {
     {"photo-strict12", case_strict12}, {"photo-strict13", case_strict13},
     {"photo-open12", case_open12}, {"photo-open13", case_open13}, {"photo-lossy", case_lossy_photo},
     {"trust", case_trust}, {"no-identity", case_no_identity}, {"answers", case_answers},
+    {"endings", case_endings},
     {"selection", case_selection}, {"mid-upload", case_mid_upload}, {"cancel", case_cancel},
     {"pump-cancels", case_pump_cancels}, {"deadlines", case_deadlines},
     {"pump-fails", case_pump_fails}, {"link-lost", case_link_lost},

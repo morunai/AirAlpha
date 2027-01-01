@@ -96,8 +96,12 @@ typedef struct {
 // nothing is done.
 //
 // On every path each SSL is freed and each connection ended once before this returns, and
-// lwIP keeps nothing of it. Connections end with a RST, also after success: no close_notify
-// and no FIN. Nothing at all is sent once the link is lost.
+// lwIP keeps nothing of it. After the user's yes to /Discover, and after success, a
+// connection ends with close_notify and FIN. That takes until the peer has acknowledged and
+// ended too, at most 0.5 s after the former and 2 s in all, and one pump. It can not change a
+// success, also if it is cut short. In every other case the connection ends with a RST.
+// Nothing at all is sent once the link is lost. Keep the loop of the netif going for a moment
+// after the return, as it may still hold the last frame.
 // An early rejection that arrives together with a cancel or the deadline is not read: the
 // outcome is then AA_SEND_UNKNOWN. Clears this thread's OpenSSL error queue.
 aa_lwip_send_result aa_lwip_send(const aa_lwip_send_request *s, aa_lwip_send_work *work);

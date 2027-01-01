@@ -22,6 +22,11 @@
 //   give received frames to netif->input, then call sys_check_timeouts()
 //   stop waiting when aa_lwip_stream_ready(s, writable) is 1, then repeat the SSL call
 //
+// LOST SEGMENTS. lwIP has no SACK and repairs one loss for each round trip at best, or only
+// after its timeout. So a stream also repeats the first segment without an ACK after 100 ms
+// of silence, then after 200 ms and so on, at most 5 times, and the next missing one at once
+// when an ACK shows that more than one was lost. All through lwIP, whose timeout goes on.
+//
 // LINK LOSS. lwIP's timers may send between two calls here, which this module cannot see.
 // So on every link loss, rejoin or replacement the caller must, in this order
 //   1. call netif_set_link_down and netif_set_down at once, also if the interface is
@@ -72,6 +77,10 @@ typedef struct {
     uint8_t busy;           // inside check or an lwIP call that may send
     uint8_t stalled;        // lwIP took less than offered, and nothing was freed since
     uint8_t eof;            // the peer sent FIN
+    uint8_t finishing;      // aa_lwip_stream_finish was called
+    uint8_t quiet;          // ticks without an ACK for what was sent
+    uint8_t holes;          // segments before recover were lost
+    uint32_t recover;
     size_t head, used;      // ring
     uint8_t rx[AA_LWIP_STREAM_RX]; // received data is copied here, so no pbuf is kept
 } aa_lwip_stream;
@@ -114,10 +123,22 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
 // in each round of the wait also enforces the cancel, the deadline and the link.
 int aa_lwip_stream_ready(aa_lwip_stream *s, int writable);
 
+// A polite end before close, e.g. after SSL_shutdown: sends FIN behind all that was written.
+// From then on the BIO only fails, and what still arrives is discarded. Call it again after
+// each round of the wait, and stop waiting at a short deadline of your own. Runs check like
+// any I/O, which may abort. Then, or whenever it is enough, call close.
+enum {
+    AA_LWIP_STREAM_FINISHED = 0,     // nothing to wait for: both ends are done, or it broke
+    AA_LWIP_STREAM_FINISHING = 1,    // the peer has not acknowledged everything
+    AA_LWIP_STREAM_ACKNOWLEDGED = 2  // it has, also the FIN, but may still send
+};
+int aa_lwip_stream_finish(aa_lwip_stream *s);
+
 // Ends the connection, in any state and as often as wanted. This is an abort, not a FIN:
 // what lwIP had queued is dropped, so a close_notify may not arrive, and nothing of the
 // connection is left for the timers. The peer gets a RST, but only if check still gives
-// the same link and the netif is up. Otherwise not a byte is sent.
+// the same link and the netif is up. Otherwise not a byte is sent. Nor is there a RST once
+// aa_lwip_stream_finish has returned FINISHED or ACKNOWLEDGED, as the peer then has it all.
 // 0 when done: lwIP and the BIO no longer refer to *s, and a BIO still in use only fails.
 // status keeps an earlier failure. NULL is ignored.
 // -1 if called from check, from an output function during I/O here, or while lwIP handles

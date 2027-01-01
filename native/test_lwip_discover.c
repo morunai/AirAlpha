@@ -450,11 +450,11 @@ static void found_by_mdns(int parts) {
     aa_lwip_receiver r;
     aa_endpoint e;
     aa_endpoint_address to;
-    begin(AA_TLS_ANYONE);
+    begin(parts ? NULL : AA_TLS_ANYONE); // the direct way could be faster than several answers
     appear(1, parts ? MDNS_PARTS : MDNS, ANSWERS);
     CHECK(run(20, one) && entry(1, &r));
     CHECK(!aa_endpoint_is_direct(&r.peer) && r.peer.instance[1] == 'b' && !r.name[0]);
-    if (parts) { phones[1].mdns = NO_MDNS; CHECK(d.attempts <= 3); }
+    if (parts) { phones[1].mdns = NO_MDNS; CHECK(!d.attempts); }
     else {
         run(15, NULL);
         CHECK(!phones[1].tries && one() && phones[1].queries > 3 && phones[1].queries < 9);

@@ -42,6 +42,8 @@ typedef struct {
     uint8_t channel;    // 6, 44 or 149. The radio must stay on it
     uint8_t shared;     // 0: the radio has the channel to itself and is always there
                         // 1: it shares it, e.g. with an AP, and offers only the master's slots
+                        // 2: as 0, and it waits for the ACK of each unicast frame and
+                        //    repeats it a few times, but never after until. See README.md
     int8_t rssi_min;    // dBm. Weaker new peers are ignored. 0 accepts any
     uint8_t accept_addba; // 1 only if the radio receives A-MPDUs and sends Block ACKs
     char name[32];      // UTF-8, ends with 0. Broadcast to everyone in range
@@ -58,7 +60,7 @@ typedef struct {
     uint8_t to[6];
     uint8_t channel;
     uint8_t rate;       // in 500 kbit/s, OFDM
-    uint8_t no_ack;     // 1: send once, without waiting for an ACK
+    uint8_t no_ack;     // 1: send once, without waiting for an ACK. Only if shared is 0
 } aa_awdl_frame;
 
 enum { AA_AWDL_PEER_UP = 1, AA_AWDL_PEER_DOWN = 2, AA_AWDL_PACKET = 3 };

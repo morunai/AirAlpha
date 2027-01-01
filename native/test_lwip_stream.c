@@ -327,10 +327,17 @@ static pid_t peer_pid;
 static report peer;
 static int lossy, drop_out, drop_in; // drop_*: everything in that direction is lost
 static uint32_t rounds;
+static uint32_t lose;                // bit n: the frame with data from now on, by number
 
 // Loses, repeats, swaps and damages frames.
 static void spoil(queue *q, int drop) {
     static queue old;
+    for (uint32_t i = 0; lose && q == &out && i < q->count; ++i) {
+        frame *f = &q->at[i];
+        if (!is_tcp(f) || f->size == 54 + (f->data[66] >> 4) * 4) continue;
+        if (lose & 1) f->data[70] ^= 1; // the checksum
+        lose >>= 1;
+    }
     if (drop) q->count = 0;
     if (!lossy || !q->count) return;
     memcpy(&old, q, sizeof old);
@@ -540,7 +547,8 @@ static void exchange(size_t total) {
     while (sent < total || got < total || peer.received < total) {
         if (sent < total) {
             int ready = aa_lwip_stream_ready(c.s, 1);
-            size_t size = 1 + dice() % 9000; // LWIP_MIN would roll twice
+            // LWIP_MIN would roll twice. Losses are repaired soon, so waiting needs more data.
+            size_t size = 1 + dice() % (total & 1 ? 30000 : 9000);
             int n = put_bytes(&c, sent, LWIP_MIN(total - sent, size));
             CHECK(n > 0 || (wants_write(&c) && ++waits));
             CHECK(ready == (n > 0));
@@ -855,6 +863,91 @@ static void case_close(void) {
     CHECK(BIO_free(c.bio) == 1 && c.s->status == AA_LWIP_STREAM_OPEN && c.s->pcb);
     c.bio = NULL;
     end(&c, AA_LWIP_STREAM_CLOSED);
+}
+
+// Lost segments are repeated long before the timeout of lwIP, which is at least 300 ms.
+static void case_repeat(void) {
+    static const struct { uint32_t lose, most; } ways[] = {
+        {0, 60}, {1 << 9, 60}, {1 << 4 | 1 << 7 | 1 << 11 | 1 << 15, 160}, {1 << 20, 160}, {3 << 19, 320}};
+    for (size_t i = 0; i < sizeof ways / sizeof *ways; ++i) {
+        conn c;
+        enum { FIRST = 60 * TCP_MSS, NEXT = 21 * TCP_MSS }; // the first opens the window
+        begin(&c, 0);
+        for (size_t sent = 0; sent < FIRST; turn()) {
+            wait_ready(&c, 1);
+            sent += (size_t)put_bytes(&c, sent, LWIP_MIN(FIRST - sent, 20000));
+        }
+        settle(1000);
+        CHECK(peer.received == FIRST && c.pcb->cwnd >= NEXT);
+        lose = ways[i].lose;
+        uint32_t start = now_ms;
+        CHECK(put_bytes(&c, FIRST, NEXT) == NEXT);
+        while (c.pcb->unacked || c.pcb->unsent) { turn(); CHECK(aa_lwip_stream_ready(c.s, 0) == 0); }
+        CHECK(peer.received == FIRST + NEXT && !lose);
+        if (now_ms - start > ways[i].most) fprintf(stderr, "way %zu took %u ms\n", i, now_ms - start);
+        CHECK(now_ms - start <= ways[i].most);
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
+    // Silence: a few repeats of one segment, which are not attempts of lwIP.
+    conn c;
+    begin(&c, 0);
+    drop_out = drop_in = 1;
+    CHECK(put_bytes(&c, 0, 100) == 100);
+    int before = tcp_out;
+    settle(250);
+    CHECK(tcp_out > before && !c.pcb->nrtx);
+    settle(20000);
+    CHECK(c.pcb->nrtx && tcp_out - before <= 5 + c.pcb->nrtx);
+    drop_out = drop_in = 0;
+    end(&c, AA_LWIP_STREAM_CLOSED);
+}
+
+// The polite end: everything arrives, then FIN, and no RST once the peer has all of it.
+static void case_finish(void) {
+    enum { NORMAL, PEER_FIRST, PEER_SENDS, PEER_STAYS, FORGOTTEN, HELD, CANCELLED, LINK, GOT_RST, WAYS };
+    for (int way = 0; way < WAYS; ++way) {
+        conn c;
+        int state = -1, status = AA_LWIP_STREAM_CLOSED;
+        begin(&c, 0);
+        if (way == PEER_FIRST) { tell(FIN, 0); settle(500); }
+        if (way == PEER_SENDS) { tell(SEND, 4 * AA_LWIP_STREAM_RX); settle(2000); } // unread
+        if (way == HELD || way == CANCELLED || way == LINK) tell(HOLD, 1);
+        CHECK(put_bytes(&c, 0, 50000) == 50000);
+        int resets = rst_out;
+        uint32_t start = now_ms;
+        CHECK(aa_lwip_stream_finish(c.s) == AA_LWIP_STREAM_FINISHING && !c.s->used);
+        CHECK(put_bytes(&c, 0, 10) == -1 && !wants_write(&c) && get_bytes(&c, 0, 10) == -1);
+        CHECK(aa_lwip_stream_ready(c.s, 0) == 1 && aa_lwip_stream_ready(c.s, 1) == 1);
+        while (now_ms - start < 20000 && (state = aa_lwip_stream_finish(c.s)) != AA_LWIP_STREAM_FINISHED) {
+            turn();
+            if (peer.eof && (way == NORMAL || way == PEER_SENDS || way == FORGOTTEN)) tell(FIN, 0);
+            if (way == FORGOTTEN && c.pcb->state == TIME_WAIT) break;
+            if (now_ms - start < 5000) continue;
+            if (way == CANCELLED) c.answer = status = AA_LWIP_STREAM_CANCELLED;
+            if (way == LINK) { ++c.link.generation; status = AA_LWIP_STREAM_LINK; }
+            if (way == GOT_RST) { tell(RST, 0); status = AA_LWIP_STREAM_RESET; }
+        }
+        int whole = way != HELD && way != CANCELLED && way != LINK;
+        CHECK(whole == (peer.received == 50000) && whole == peer.eof);
+        if (way == FORGOTTEN) { // lwIP frees the pcb meanwhile, and another one takes its place
+            CHECK(tcp_tw_pcbs == c.pcb);
+            settle(3 * 60000);
+            CHECK(!tcp_tw_pcbs);
+            struct tcp_pcb *held[MEMP_NUM_TCP_PCB];
+            for (int i = 0; i < MEMP_NUM_TCP_PCB; ++i) CHECK((held[i] = tcp_new_ip_type(IPADDR_TYPE_V6)));
+            CHECK(aa_lwip_stream_finish(c.s) == AA_LWIP_STREAM_FINISHED && !c.s->pcb);
+            for (int i = 0; i < MEMP_NUM_TCP_PCB; ++i) tcp_abort(held[i]);
+        } else {
+            CHECK(state == (way == HELD ? AA_LWIP_STREAM_FINISHING : way == PEER_STAYS ?
+                            AA_LWIP_STREAM_ACKNOWLEDGED : AA_LWIP_STREAM_FINISHED));
+        }
+        if (way == PEER_SENDS) CHECK(peer.sent == 4 * AA_LWIP_STREAM_RX);
+        CHECK(c.s->status == (status == AA_LWIP_STREAM_CLOSED ? AA_LWIP_STREAM_OPEN : status));
+        CHECK(aa_lwip_stream_close(c.s) == 0 && !tcp_tw_pcbs && !tcp_active_pcbs);
+        CHECK(rst_out - resets == (way == HELD || way == CANCELLED));
+        end(&c, status);
+    }
+    CHECK(aa_lwip_stream_finish(NULL) == AA_LWIP_STREAM_FINISHED);
 }
 
 static conn *active;
@@ -1266,7 +1359,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"write-wait", case_write_wait}, {"read-wait", case_read_wait}, {"no-memory", case_no_memory},
     {"fin", case_fin}, {"reset", case_reset}, {"gate", case_gate},
     {"link-loss", case_link_loss}, {"held-packets", case_held_packets},
-    {"close", case_close}, {"close-inside", case_close_inside},
+    {"repeat", case_repeat}, {"finish", case_finish}, {"close", case_close}, {"close-inside", case_close_inside},
     {"close-in-attach", case_close_in_attach},
     {"tls12", case_tls12}, {"tls13", case_tls13}, {"tls-deadline", case_tls_deadline},
     {"tls-error", case_tls_error},

@@ -12,6 +12,7 @@
 #error "TCP windows must fit 16 bits"
 #endif
 _Static_assert(AA_LWIP_STREAM_RX == TCP_WND, "the ring must hold one receive window");
+_Static_assert(TCP_SLOW_INTERVAL == 100, "on_poll");
 
 // The zone is the netif index, so the index must still lead to the same netif. A removed
 // netif is only compared here, never read.
@@ -20,12 +21,22 @@ static int link_up(const struct netif *netif, uint32_t scope_id) {
            netif && netif_is_up(netif) && netif_is_link_up(netif);
 }
 
+// After our FIN lwIP may free the pcb without a callback, in TIME_WAIT.
+static void forget_freed(aa_lwip_stream *s) {
+    if (!s->finishing || !s->pcb) return;
+    struct tcp_pcb *const lists[] = {tcp_active_pcbs, tcp_tw_pcbs};
+    for (int i = 0; i < 2; ++i) for (struct tcp_pcb *p = lists[i]; p; p = p->next)
+        if (p == s->pcb && p->callback_arg == s) return;
+    s->pcb = NULL;
+}
+
 // Ends the connection and forgets unread data. Never from inside a callback for pcb.
 static void drop(aa_lwip_stream *s, int reset) {
     struct tcp_pcb *pcb = s->pcb;
     s->pcb = NULL;
     s->head = s->used = 0;
     if (!pcb) return;
+    if (pcb->state == FIN_WAIT_2) reset = 0; // the peer has acknowledged our FIN
     tcp_arg(pcb, NULL);
     tcp_recv(pcb, NULL);
     tcp_sent(pcb, NULL);
@@ -54,9 +65,10 @@ static int inside(const aa_lwip_stream *s) {
     return s->busy || (s->pcb && s->pcb == tcp_input_pcb);
 }
 
-// The gate before all I/O. After 0 nothing may be read or sent.
-static int usable(aa_lwip_stream *s) {
+// The gate before anything is sent. After 0 nothing may be.
+static int allowed(aa_lwip_stream *s) {
     if (!s || inside(s)) return 0;
+    forget_freed(s);
     if (s->status != AA_LWIP_STREAM_OPEN && s->status != AA_LWIP_STREAM_RESET) return 0;
     int same, status = ask(s, &same);
     if (s->status == AA_LWIP_STREAM_CANCELLED) status = s->status; // check tried to close
@@ -65,6 +77,9 @@ static int usable(aa_lwip_stream *s) {
     drop(s, same);
     return 0;
 }
+
+// The same for all I/O of the caller.
+static int usable(aa_lwip_stream *s) { return s && !s->finishing && allowed(s); }
 
 // Errors stay queued in lwIP, which tries again from its timers. If the route is gone, the
 // next check ends the connection.
@@ -82,10 +97,15 @@ static int has_room(const aa_lwip_stream *s) {
 // nothing of the caller.
 
 static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
-    (void)pcb; (void)err; // always ERR_OK
+    (void)err; // always ERR_OK
     aa_lwip_stream *s = arg;
     if (!p) {
         s->eof = 1;
+        return ERR_OK;
+    }
+    if (s->finishing) {
+        tcp_recved(pcb, p->tot_len); // or the peer's FIN could be stuck behind a full window
+        pbuf_free(p);
         return ERR_OK;
     }
     // Cannot happen, as the window is only opened by reading. lwIP then keeps p, one at
@@ -100,21 +120,38 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
     return ERR_OK;
 }
 
+// Queues the first segment without an ACK again. lwIP sends it after the callback. Does not
+// count as one of lwIP's own attempts, which would make its timeout longer.
+static void repeat(struct tcp_pcb *pcb) {
+    u8_t attempts = pcb->nrtx;
+    tcp_rexmit(pcb);
+    pcb->nrtx = attempts;
+}
+
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t length) {
-    (void)pcb; (void)length;
-    ((aa_lwip_stream *)arg)->stalled = 0;
+    (void)length;
+    aa_lwip_stream *s = arg;
+    s->stalled = s->quiet = 0;
+    // As in RFC 6582: an ACK for only a part of what was sent before the loss.
+    if (s->holes && TCP_SEQ_LT(pcb->lastack, s->recover)) repeat(pcb);
+    else s->holes = 0;
     return ERR_OK;
 }
 
-// Twice a second. For memory that something else than this connection has freed.
+// After each tick of 100 ms without a new ACK.
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
-    return on_sent(arg, pcb, 0);
+    aa_lwip_stream *s = arg;
+    s->stalled = 0; // for memory that something else than this connection has freed
+    if (!pcb->unacked) s->quiet = 0;
+    else if (s->quiet < 16 && !(++s->quiet & (s->quiet - 1))) repeat(pcb);
+    return ERR_OK;
 }
 
 // lwIP frees the pcb itself. Unread data stays readable.
 static void on_error(void *arg, err_t err) {
     aa_lwip_stream *s = arg;
     s->pcb = NULL;
+    if (s->finishing && err == ERR_CLSD) return; // both ends are done
     if (s->status != AA_LWIP_STREAM_OPEN) return;
     s->status = AA_LWIP_STREAM_RESET;
     s->error = err;
@@ -264,7 +301,7 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
     s->bio = b;
     s->pcb = pcb;
     s->error = 0;
-    s->stalled = s->eof = 0;
+    s->stalled = s->eof = s->finishing = s->quiet = s->holes = 0;
     s->head = s->used = 0;
     tcp_bind_netif(pcb, NULL);
     tcp_arg(pcb, s);
@@ -279,7 +316,34 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
 int aa_lwip_stream_ready(aa_lwip_stream *s, int writable) {
     LWIP_ASSERT_CORE_LOCKED();
     if (!usable(s) || !s->pcb) return 1;
+    if (!s->holes && s->pcb->flags & TF_INFR) { // lwIP has just seen a loss
+        s->holes = 1;
+        s->recover = s->pcb->snd_nxt;
+    }
     return writable ? has_room(s) : s->used || s->eof;
+}
+
+int aa_lwip_stream_finish(aa_lwip_stream *s) {
+    LWIP_ASSERT_CORE_LOCKED();
+    if (!allowed(s) || !s->pcb) return AA_LWIP_STREAM_FINISHED;
+    if (!s->finishing) {
+        s->finishing = 1;
+        s->busy = 1;
+        if (s->used) tcp_recved(s->pcb, (u16_t)s->used);
+        s->busy = 0;
+        s->head = s->used = 0;
+    }
+    // Without memory lwIP sends the FIN later by itself, and this changes nothing.
+    if (s->pcb->state == ESTABLISHED || s->pcb->state == CLOSE_WAIT) {
+        s->busy = 1;
+        tcp_shutdown(s->pcb, 0, 1);
+        s->busy = 0;
+    }
+    switch (s->pcb->state) {
+    case TIME_WAIT: return AA_LWIP_STREAM_FINISHED;
+    case FIN_WAIT_2: return AA_LWIP_STREAM_ACKNOWLEDGED;
+    default: return AA_LWIP_STREAM_FINISHING;
+    }
 }
 
 int aa_lwip_stream_close(aa_lwip_stream *s) {
@@ -292,6 +356,7 @@ int aa_lwip_stream_close(aa_lwip_stream *s) {
         return -1;
     }
     int same = 0;
+    forget_freed(s);
     if (s->pcb) ask(s, &same); // only whether a RST may be sent
     drop(s, same);
     if (s->bio) BIO_set_data(s->bio, NULL);
