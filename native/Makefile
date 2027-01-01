@@ -19,7 +19,7 @@ OBJDUMP = objdump
 CFLAGS = --target=$(TARGET) -march=armv8-a -std=c11 -ffreestanding -nostdlibinc -fPIC -O2 \
 	-Wall -Wextra -Werror
 
-MODULES = upload playback discovery snapshot negotiation transfer photo_transfer \
+MODULES = upload playback discovery endpoint snapshot negotiation transfer photo_transfer \
 	$(basename $(wildcard upload_http.c upload_reply.c))
 OBJECTS = $(MODULES:%=$(BUILD)/%.o)
 LIBRARY = $(BUILD)/libairalpha.a

@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 
 MODULES = """tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client send_photo
-    verified_source upload playback discovery snapshot negotiation transfer photo_transfer upload_http upload_reply""".split()
+    verified_source upload playback discovery endpoint snapshot negotiation transfer photo_transfer
+    upload_http upload_reply""".split()
 # SONAME, and the name of the real file in glibc releases before 2.34.
 RUNTIME = [("libpthread.so.0", "libpthread-2.*.so"), ("libdl.so.2", "libdl-2.*.so"),
            ("libm.so.6", "libm-2.*.so"), ("libc.so.6", "libc-2.*.so")]
@@ -119,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for option, text in [
             ("lld", "rust-lld executable, or another generic lld"),
-            ("objects", "directory with the 18 objects from make tls-aarch64"),
+            ("objects", "directory with the 19 objects from make tls-aarch64"),
             ("openssl-lib", "directory with libssl.a and libcrypto.a"),
             ("glibc-runtime", "directory with libc.so.6 and the other glibc shared libraries"),
             ("glibc-dev", "directory with crti.o, crtn.o and libc_nonshared.a"),
