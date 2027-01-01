@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,9 @@ static const aa_link LINK = {7, 3};
 static struct {
     int fd, socket_error, getfl_error, setfl_error, setfd_error, connect_error; // script
     int option_error, so_error, peer_error;
+    size_t flip_at; uint8_t flip;       // changes one byte of the reported peer
+    socklen_t peer_size;                // reported instead of the real size if peer_sized
+    int peer_sized;
     int sockets, connects, options, names, closes, flags, fd_flags;             // record
     struct sockaddr_in6 to;
 } os;
@@ -55,7 +59,10 @@ static int fake_getsockopt(int fd, int level, int name, void *value, socklen_t *
 static int fake_getpeername(int fd, struct sockaddr *peer, socklen_t *size) {
     CHECK(fd == os.fd && !os.closes && *size == sizeof os.to);
     ++os.names;
-    memcpy(peer, &os.to, sizeof os.to);
+    struct sockaddr_in6 from = os.to;
+    ((uint8_t *)&from)[os.flip_at] ^= os.flip;
+    memcpy(peer, &from, sizeof from);
+    if (os.peer_sized) *size = os.peer_size;
     return result(os.peer_error);
 }
 // Fails after closing, as an interrupted close may. Must not be repeated or reported.
@@ -193,6 +200,81 @@ static void test_reselected(void) {
         over(cases[i].want, 0, 1);
     }
 }
+// As above, with address, port, link and deadline all equal: only a name tells.
+static void test_renamed(void) {
+    for (int i = 0; i < 6; ++i) for (int ready = 0; ready < 2; ++ready) {
+        pending();
+        aa_peer *p = &T.peer[1];
+        size_t index = 1;
+        if (i == 0) { // another row, instance and host
+            memcpy(T.peer[0].ipv6, p->ipv6, 16);
+            index = 0;
+        } else if (i == 1) { // another instance on the same host
+            memcpy(T.peer[0].ipv6, p->ipv6, 16);
+            memcpy(T.peer[0].host, p->host, sizeof p->host);
+            index = 0;
+        } else if (i == 2) { p->instance[0] = 2; p->instance[2] = 'x'; } // longer
+        else if (i == 3) p->host[1] = 'x';                               // first label
+        else if (i == 4) p->host[8] = 'x';                               // last label
+        else memcpy(p->host + 9, "\x01x", 3);                            // one more label
+        CHECK(!aa_endpoint_select(&E, &T, index, LINK, NOW, END));
+        CHECK(step(&T, LINK, NOW, ready) == AA_ENDPOINT_CHANGED);
+        CHECK(!os.options && !os.names);
+        over(AA_ENDPOINT_CHANGED, 0, 1);
+    }
+    // A shorter host, so that the old name has more labels than the new one. A zero
+    // byte inside a label does not end a name.
+    for (int i = 0; i < 2; ++i) {
+        reset();
+        if (i) T.peer[1].host[1] = 0; else memcpy(T.peer[1].host + 9, "\x01x", 3);
+        CHECK(!aa_endpoint_select(&E, &T, 1, LINK, NOW, END));
+        CHECK(start() == AA_CONNECT_PENDING);
+        if (i) T.peer[1].host[2] = 'x'; else T.peer[1].host[9] = 0;
+        CHECK(!aa_endpoint_select(&E, &T, 1, LINK, NOW, END));
+        CHECK(step(&T, LINK, NOW, 1) == AA_ENDPOINT_CHANGED);
+        over(AA_ENDPOINT_CHANGED, 0, 1);
+    }
+}
+// The same peer keeps its socket at any index, in any ASCII case, selected again or not.
+static void test_same_peer(void) {
+    for (int i = 0; i < 4; ++i) for (int again = 0; again < 2; ++again) {
+        pending();
+        size_t index = 1;
+        if (i == 1) { T.peer[0] = T.peer[1]; T.count = 1; index = 0; } // row 0 withdrawn
+        if (i == 2) { aa_peer p = T.peer[1]; T.peer[1] = T.peer[0]; T.peer[0] = p; index = 0; }
+        if (i == 3) {
+            T.peer[1].instance[1] = 'B'; T.peer[1].host[2] = 'B'; T.peer[1].host[8] = 'L';
+            T.peer[1].host[20] = 'x';    // after the root
+            T.peer[1].instance[20] = 'x'; // after the label
+        }
+        if (again) CHECK(!aa_endpoint_select(&E, &T, index, LINK, NOW, END));
+        CHECK(step(&T, LINK, NOW, 0) == AA_CONNECT_PENDING);
+        CHECK(step(&T, LINK, NOW, 1) == AA_CONNECT_CONNECTED);
+        over(AA_CONNECT_CONNECTED, 0, 0);
+    }
+}
+static void wrong_peer(void) {
+    CHECK(step(&T, LINK, NOW, 1) == AA_CONNECT_PEER && os.names == 1);
+    over(AA_CONNECT_PEER, 0, 1);
+}
+// Every byte of the family, port, address and scope counts, and so does the length.
+static void test_wrong_peer(void) {
+#define FIELD(name) {offsetof(struct sockaddr_in6, name), sizeof os.to.name}
+    static const struct { size_t at, size; } fields[] = {
+        FIELD(sin6_family), FIELD(sin6_port), FIELD(sin6_addr), FIELD(sin6_scope_id)};
+    for (size_t i = 0; i < 4; ++i) for (size_t k = 0; k < fields[i].size; ++k) {
+        pending();
+        os.flip_at = fields[i].at + k; os.flip = 1;
+        wrong_peer();
+    }
+    static const socklen_t sizes[] = {0, sizeof(struct sockaddr_in), sizeof os.to - 1,
+                                      sizeof os.to + 1, sizeof(struct sockaddr_storage)};
+    for (size_t i = 0; i < 5; ++i) {
+        pending();
+        os.peer_sized = 1; os.peer_size = sizes[i];
+        wrong_peer();
+    }
+}
 static void test_cancel_arguments(void) {
     int fd = 99;
     pending();
@@ -221,6 +303,8 @@ static void test_cancel_arguments(void) {
 
 int main(void) {
     test_connects(); test_start_fails(); test_step_fails(); test_invalidated();
-    test_reselected(); test_cancel_arguments();
-    puts("PASS endpoint_connect: connects start step invalidated reselected cancel arguments");
+    test_reselected(); test_renamed(); test_same_peer(); test_wrong_peer();
+    test_cancel_arguments();
+    puts("PASS endpoint_connect: connects start step invalidated reselected "
+         "renamed same peer wrong peer cancel arguments");
 }

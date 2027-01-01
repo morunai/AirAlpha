@@ -26,13 +26,16 @@ enum {
     AA_CONNECT_CONNECTED = 2,
     // AA_ENDPOINT_* failures, -1 to -7, are returned as they are
     AA_CONNECT_SYSTEM = -20,  // a system call failed or the peer refused, see c->error
-    AA_CONNECT_CANCELLED = -21
+    AA_CONNECT_CANCELLED = -21,
+    AA_CONNECT_PEER = -22     // connected, but not to the selected address, port and scope
 };
 
 // Read only for callers. Do not copy while pending, or the socket has two owners.
 typedef struct {
     aa_endpoint *endpoint;       // borrowed while pending. Must stay in place
     aa_endpoint_address address; // what connect was given
+    uint8_t instance[64];        // names of the selected peer, encoded as in aa_peer
+    uint8_t host[255];
     aa_link link;
     uint64_t deadline;
     int fd;                      // valid only while status is AA_CONNECT_PENDING
@@ -50,7 +53,11 @@ int aa_connect_start(aa_connect *c, aa_endpoint *e, const aa_peers *peers,
 
 // Runs aa_endpoint_use first, whatever ready is, so expiry, a link change or a changed
 // record closes the socket even if it has connected. So does selecting something else
-// into the same aa_endpoint. Only then, and only if ready is nonzero, looks at the result.
+// into the same aa_endpoint, even another instance or host at the same address and port.
+// Names are compared as in DNS, ignoring ASCII case, and the peer may be at any index.
+// Selecting the same peer again with the same link and deadline changes nothing.
+// Only then, and only if ready is nonzero, looks at the result. The system must report
+// exactly the selected address, port and scope as the peer, or this is AA_CONNECT_PEER.
 // A wrong ready is harmless: an unfinished connect stays AA_CONNECT_PENDING.
 //
 // For AA_CONNECT_CONNECTED, *fd is a non-blocking, close-on-exec socket now owned by the
