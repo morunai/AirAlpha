@@ -11,7 +11,8 @@
 //   aa_photo_transfer t = {0};     one per photo and /Ask, never reset or reused
 //   aa_photo_transfer_ask          -> write out
 //   aa_photo_transfer_receive      until AA_ACCEPTED
-//   aa_photo_transfer_send         or aa_photo_transfer_abort
+//   aa_photo_transfer_send         or aa_photo_transfer_abort. Over TLS send with
+//                                  aa_tls_photo_send from tls_photo.h instead
 //   aa_reply_receive(&t.reply, ...) and aa_reply_end, as described in transfer.h
 //
 // CONSENT LIFETIME. The ask moves the negotiation into t, so only a reply given to
@@ -75,6 +76,13 @@ void aa_photo_transfer_abort(aa_photo_transfer *t);
 // sink rules. pseudonym and push_token are optional, see aa_upload_ids. Call once
 // after AA_ACCEPTED: any call uses up t, including one made too early. Without an
 // open ask it returns AA_PB_ARGUMENT and changes nothing.
+//
+// TRUSTED SINK. Only the session is checked against the consent. sink and sink_ctx
+// are opaque: a sink that writes to another connection is not noticed, and that
+// peer gets a photo it was never asked about. The caller must guarantee that the
+// sink writes to the connection described by the session and nowhere else. Meant
+// for offline use and tests. For TLS never pass aa_tls_write here, call
+// aa_tls_photo_send, which takes the session from the writer itself.
 int aa_photo_transfer_send(aa_photo_transfer *t, const aa_session *,
                            const char *pseudonym, const char *push_token,
                            void *sink_ctx, aa_write sink);

@@ -31,13 +31,15 @@ The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The bui
 
 ## Optional TLS check on macOS
 
-With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the session, writer and reply checks separately from the portable tests.
+With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the TLS checks separately from the portable tests.
 
 ```sh
 for test in native/test_tls_*.py; do python3 "$test" || exit 1; done
 ```
 
 These tests use in-memory TLS connections and temporary certificates. Build output stays in local `airalpha-tls*` directories.
+
+For photo uploads, use `aa_tls_photo_send` from `native/tls_photo.h`. It checks consent against the session held by the writer. Passing a separate session and an opaque writer to the generic transfer function can send a photo to the wrong connection.
 
 The host adapter requires an expected peer identity and a trusted certificate chain. Compatibility with the certificates presented by a stock iPhone in AirDrop mode is unverified. The AArch64 archive excludes this adapter.
 
