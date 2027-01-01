@@ -34,6 +34,10 @@ typedef struct {
     uint64_t generation; // last one issued
     uint64_t deadline, seen; // seen is the latest time given
     int status;          // why the last search ended
+    struct {             // private, see aa_link_search_keep
+        uint8_t ipv6[16], used, away;
+        uint64_t grace, until;
+    } kept;
 } aa_link_search;
 
 // The interface came up: start a search. Refused while one is running, as an event was
@@ -71,7 +75,29 @@ int aa_link_search_direct(aa_link_search *s, aa_link from, uint64_t now, const u
 
 // Removes the direct peer, and if the peer was lost also every DNS-SD row with its address,
 // as nobody is there any more. Needs no time. Does nothing if from is not the current link.
-void aa_link_search_forget(aa_link_search *s, aa_link from, const uint8_t mac[6], int lost);
+// 1 if the peer was lost but is the one to keep: then its rows stay for now.
+int aa_link_search_forget(aa_link_search *s, aa_link from, const uint8_t mac[6], int lost);
+
+// A SELECTED PEER MAY COME BACK. AWDL peers are lost for seconds at a time. After keep the
+// loss of the peer of *e leaves its rows alone for grace, in units of now, counted from the
+// next call with a time. Meanwhile aa_endpoint_use still gives AA_ENDPOINT_OK, for the same
+// address and port, and TCP repeats what is lost. If aa_link_search_back reports the same MAC
+// address in time, nothing has happened. Otherwise the rows go and *e fails as GONE, for good.
+//
+// This never leads to another device's address, as no search or choice is made. But who comes
+// back at a MAC address is not proven by that: a new connection must show the same key.
+// Not kept: a record withdrawn or changed by its owner, and anything after the link was lost,
+// rejoined or expired, which ends this too.
+//
+// One peer at a time: another e replaces it, and NULL ends it. Rows of one that is away go at
+// once then. *e is only read here. AA_OK, AA_LINK_ARGUMENT, or AA_LINK_STALE if e is not for
+// the current link, without effect.
+int aa_link_search_keep(aa_link_search *s, const aa_endpoint *e, uint64_t grace);
+// The AWDL node reports the peer as up again.
+void aa_link_search_back(aa_link_search *s, aa_link from, const uint8_t mac[6]);
+// Whether the peer of *e is kept and away as of the latest call: better wait than start a
+// connection, and something to show to the user.
+int aa_link_search_away(const aa_link_search *s, const aa_endpoint *e);
 
 // Call before every aa_endpoint_select, aa_endpoint_use, aa_connect_start and
 // aa_connect_step, and pass on both results, also after a failure: then the table is

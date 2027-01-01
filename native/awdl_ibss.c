@@ -41,9 +41,9 @@ int aa_awdl_ibss_action_out(const aa_awdl_frame *f, aa_awdl_ibss_action *a) {
     memcpy(a->to, f->to, 6);
     memcpy(a->bssid, BSSID, 6);
     a->channel = f->channel;
-    a->mhz = (uint16_t)((f->channel == 6 ? 2407 : 5000) + 5 * f->channel);
+    a->dwell = 0;
     a->body = f->data + MAC;
-    a->length = f->length - MAC;
+    a->length = (uint16_t)(f->length - MAC);
     return 1;
 }
 

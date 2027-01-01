@@ -10,9 +10,9 @@ HERE = Path(__file__).resolve().parent
 def test(lib):
     lib.aa_ble_wake_start.restype = lib.aa_ble_wake_stop.restype = c.c_size_t
 
-    def start(step, address):
+    def start(step, address, tag=None):
         out = (c.c_uint8 * 36)(*[0xee] * 36)
-        n = lib.aa_ble_wake_start(step, address, out)
+        n = lib.aa_ble_wake_start(step, address, tag, out)
         assert all(b == 0xee for b in out[n:])
         return bytes(out[:n])
 
@@ -33,6 +33,16 @@ def test(lib):
     assert apple[3] == len(apple) - 4 == 18
     assert apple[4:] == bytes(8) + b"\1" + bytes(9)  # no identity in it
     assert not start(0, None)
+
+    # Version 3 differs only in the interval, the version and what is before it. The bytes are
+    # those of anonymous_advert_bytes in owly's proto/ble.rs.
+    tag = bytes.fromhex("123456")
+    three = [start(i, bytes(range(0xf1, 0xf7)), tag) for i in range(6)]
+    assert three[:2] + three[4:] == [off, address, on, end]
+    assert three[2].hex() == "0106200f" + "a000a000" + "0001" + "00" * 7 + "07" + "00"
+    wanted = "0512" + "40" + "123456" + "00" * 4 + "03" + "00" * 8 + "00"
+    assert three[3].hex() == "01082020" + "1b" + "02011a" + "17ff4c00" + wanted + "00" * 4
+    assert start(3, bytes(6), bytes(3))[17:19].hex() == "0000"
 
     done = lib.aa_ble_wake_done
     ok, no = bytes.fromhex("040e0401052000"), bytes.fromhex("040e040105200c")

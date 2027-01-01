@@ -22,7 +22,8 @@ typedef struct {
 } aa_peer;
 
 // Zero this at the start of each bounded search. TTLs are not tracked, so do not
-// keep entries beyond that search. Removal shifts indices.
+// keep entries beyond that search. Removal shifts indices. An instance is often a random ID
+// and no name to show: lwip_discover.h asks for one.
 typedef struct {
     aa_peer peer[AA_MAX_PEERS];
     size_t count;

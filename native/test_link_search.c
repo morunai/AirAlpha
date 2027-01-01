@@ -251,8 +251,92 @@ static void test_direct(void) {
     CHECK(aa_link_search_direct(&s, l, END, mac) == AA_LINK_EXPIRED && empty(&s));
 }
 
+// The selected peer may be lost for a while.
+static void test_keep(void) {
+    enum { GRACE = 50 };
+    static const uint8_t mac[6] = {0, 0x11, 0x22, 0x33, 0x44, 0x55}, other[6] = {2, 9};
+    const aa_peers *p; aa_link l;
+    for (int dns = 0; dns < 2; ++dns) for (int how = 0; how < 9; ++how) {
+        aa_link_search s = {0};
+        aa_link link = up(&s, IF, NOW, END);
+        CHECK(aa_link_search_direct(&s, link, NOW, mac) == AA_OK);
+        if (dns) { // the same address by DNS-SD, and no direct row
+            uint8_t ip[16];
+            memcpy(ip, s.peers.peer[0].ipv6, 16);
+            CHECK(!aa_link_search_forget(&s, link, mac, 0) && feed(&s, link, NOW, 'a') == AA_OK);
+            memcpy(s.peers.peer[0].ipv6, ip, 16);
+        }
+        aa_endpoint e = pick(&s, NOW);
+        CHECK(aa_link_search_direct(&s, link, NOW, other) == AA_OK);
+        CHECK(aa_link_search_keep(&s, &e, GRACE) == AA_OK && !aa_link_search_away(&s, &e));
+        // Only for this peer.
+        CHECK(!aa_link_search_forget(&s, link, other, 1) && s.peers.count == 1);
+        CHECK(aa_link_search_direct(&s, link, NOW, other) == AA_OK);
+        for (int i = 0; i < 2; ++i) CHECK(aa_link_search_forget(&s, link, mac, 1) == 1 && s.peers.count == 2);
+        CHECK(aa_link_search_away(&s, &e));
+        // Counted from the next call, not from the loss.
+        CHECK(use(e, &s, NOW+10) == AA_ENDPOINT_OK && use(e, &s, NOW+10+GRACE-1) == AA_ENDPOINT_OK);
+        int want = AA_ENDPOINT_GONE;
+        size_t rows = 1;
+        if (how == 0) want = AA_ENDPOINT_OK; // back in time, and lost again with a whole grace
+        if (how == 1) aa_link_search_back(&s, link, other); // somebody else
+        if (how == 2) aa_link_search_back(&s, (aa_link){IF, link.generation + 1}, mac);
+        if (how == 3) { CHECK(aa_link_search_keep(&s, NULL, 0) == AA_OK); CHECK(s.peers.count == 1); }
+        if (how == 4) { // another choice
+            aa_endpoint f;
+            CHECK(aa_endpoint_select(&f, &s.peers, 1, link, NOW+59, END) == AA_ENDPOINT_OK);
+            CHECK(aa_link_search_keep(&s, &f, GRACE) == AA_OK && s.peers.count == 1);
+            CHECK(aa_link_search_forget(&s, link, other, 1) == 1 && use(f, &s, NOW+59) == AA_ENDPOINT_OK);
+            CHECK(aa_link_search_away(&s, &f) && !aa_link_search_away(&s, &e));
+            rows = 0; // that one does not come back either
+        }
+        if (how == 5) { CHECK(aa_link_search_down(&s, IF) == AA_OK && !aa_link_search_away(&s, &e)); over(&s, NOW+59, link, e, AA_LINK_DOWN); continue; }
+        if (how == 6) { // the same again after a rejoin is another link
+            CHECK(aa_link_search_rejoin(&s, IF, NOW+59, END) == AA_OK);
+            aa_link_search_back(&s, link, mac); aa_link_search_back(&s, s.link, mac);
+            CHECK(aa_link_search_keep(&s, &e, GRACE) == AA_LINK_STALE);
+            CHECK(aa_link_search_direct(&s, s.link, NOW+59, mac) == AA_OK && use(e, &s, NOW+59) == AA_ENDPOINT_LINK);
+            CHECK(!aa_link_search_forget(&s, s.link, mac, 1) && !s.peers.count);
+            continue;
+        }
+        if (how == 7 && dns) { packet('a', 0); CHECK(aa_link_search_response(&s, link, NOW+59, pkt, len) == AA_OK); }
+        if (how == 8) { // chosen again: the time goes on
+            CHECK(aa_link_search_keep(&s, &e, GRACE) == AA_OK && s.peers.count == 2);
+        }
+        if (how == 0) {
+            aa_link_search_back(&s, link, mac);
+            CHECK(!aa_link_search_away(&s, &e) && use(e, &s, NOW+500) == AA_ENDPOINT_OK);
+            CHECK(aa_link_search_forget(&s, link, mac, 1) == 1 && use(e, &s, NOW+510) == AA_ENDPOINT_OK);
+            CHECK(use(e, &s, NOW+510+GRACE-1) == AA_ENDPOINT_OK);
+            aa_link_search_back(&s, link, mac);
+            rows = 2;
+        }
+        CHECK(use(e, &s, NOW+600) == want && s.peers.count == rows && !aa_link_search_away(&s, &e));
+        if (want) { // too late
+            aa_link_search_back(&s, link, mac);
+            CHECK(use(e, &s, NOW+600) == want);
+        }
+    }
+    aa_link_search s = {0};
+    aa_link link = up(&s, IF, NOW, UINT64_MAX);
+    CHECK(aa_link_search_direct(&s, link, NOW, mac) == AA_OK);
+    aa_endpoint e = pick(&s, NOW), none = {0};
+    CHECK(aa_link_search_keep(NULL, &e, 1) == AA_LINK_ARGUMENT && aa_link_search_keep(&s, &none, 1) == AA_LINK_ARGUMENT);
+    none.status = AA_ENDPOINT_GONE; CHECK(aa_link_search_keep(&s, &none, 1) == AA_LINK_ARGUMENT);
+    CHECK(!aa_link_search_away(NULL, &e) && !aa_link_search_away(&s, NULL) && !aa_link_search_away(&s, &e));
+    CHECK(aa_link_search_keep(&s, &e, UINT64_MAX) == AA_OK && aa_link_search_forget(&s, link, mac, 1));
+    CHECK(aa_link_search_current(&s, UINT64_MAX-1, &p, &l) == AA_OK && p->count == 1); // no overflow
+    CHECK(aa_link_search_keep(&s, NULL, 0) == AA_OK && !s.peers.count);
+    s = (aa_link_search){0};
+    link = up(&s, IF, NOW, END);
+    CHECK(aa_link_search_direct(&s, link, NOW, mac) == AA_OK);
+    e = pick(&s, NOW);
+    CHECK(aa_link_search_keep(&s, &e, 0) == AA_OK && aa_link_search_forget(&s, link, mac, 1));
+    CHECK(use(e, &s, NOW) == AA_ENDPOINT_GONE);
+}
+
 int main(void) {
     test_flow(); test_reused_index(); test_rejoin(); test_stale();
-    test_expiry(); test_refused(); test_exhausted(); test_direct();
-    puts("PASS link search: flow reused-index rejoin stale expiry refused exhausted direct");
+    test_expiry(); test_refused(); test_exhausted(); test_direct(); test_keep();
+    puts("PASS link search: flow reused-index rejoin stale expiry refused exhausted direct keep");
 }

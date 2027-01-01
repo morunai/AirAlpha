@@ -24,6 +24,10 @@ typedef struct {
 // port or flags, which no DNS-SD row can look like, and no packet can change it. It does not
 // say that the peer is a receiver. Only aa_link_search_direct adds one. An endpoint for it
 // fails as GONE once the row is removed, because the peer was lost.
+//
+// SHORT LOSS. aa_link_search_keep delays that removal for the selected peer, whichever way it
+// was found. An endpoint then needs no second selection and may be used for a further
+// connection, until the first failure of aa_endpoint_use, which stays final.
 enum { AA_ENDPOINT_DIRECT_PORT = 8770 };
 static inline int aa_endpoint_is_direct(const aa_peer *p) {
     return !p->instance[0] && !p->host[0] && !p->port && p->has_ipv6;
@@ -40,7 +44,8 @@ enum {
     AA_ENDPOINT_AMBIGUOUS = -7  // several rows have this instance name
 };
 
-// Read only for callers. aa_endpoint_is_direct(&e->peer) tells how it was found. Holds no pointers, so the table may change or go away.
+// Read only for callers. aa_endpoint_is_direct(&e->peer) tells how it was found. Holds no
+// pointers, so the table may change or go away.
 // Keep one object: a copy does not learn that the original has failed.
 typedef struct {
     aa_peer peer;

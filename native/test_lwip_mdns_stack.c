@@ -57,7 +57,10 @@ void aa_lwip_check_owner(void) {}
 uint32_t aa_lwip_random(void) { static uint32_t x = 1; return x = x * 1664525 + 1013904223; }
 u32_t sys_now(void) { return clock_ms; }
 
-static uint64_t now(void *arg) { CHECK(arg == &clock_ms); ++calls; return clock_ms; }
+// The clock of the search is finer and moves with every read, like a real one.
+enum { MS = 1000000 };
+static uint64_t at(void) { static uint32_t reads; return (uint64_t)clock_ms * MS + ++reads; }
+static uint64_t now(void *arg) { CHECK(arg == &clock_ms); ++calls; return at(); }
 
 static uint8_t asked[4][AA_MAX_QUERY];  // the latest round of questions
 static size_t asked_size[4];
@@ -147,7 +150,7 @@ static void not_received(void) {
     CHECK(calls == before && rx.result == NO_CALL && s.peers.count == count);
 }
 static void one_peer(void) {
-    CHECK(s.peers.count == 1 && s.seen == clock_ms);
+    CHECK(s.peers.count == 1 && s.seen / MS == clock_ms);
     const aa_peer *p = &s.peers.peer[0];
     CHECK(p->instance[0] == 1 && p->instance[1] == 'a');
     CHECK(!memcmp(p->host, "\4peer\5local", 12)); // with the root label
@@ -175,7 +178,7 @@ static void timers(void) {
 // Questions sent by one call, which must return want.
 static unsigned ask(int again, int want) {
     questions = 0;
-    CHECK(aa_lwip_mdns_query(&rx, 1000, again) == want);
+    CHECK(aa_lwip_mdns_query(&rx, 1000 * (uint64_t)MS, again) == want);
     return questions;
 }
 static int is_question(unsigned i, const aa_peer *peer) { // NULL: browse
@@ -184,16 +187,16 @@ static int is_question(unsigned i, const aa_peer *peer) { // NULL: browse
     return n && asked_size[i] == n && !memcmp(asked[i], q, n);
 }
 static void queries(uint32_t index) {
-    CHECK(aa_link_search_rejoin(&s, index, clock_ms, clock_ms + 60000) == AA_OK);
+    CHECK(aa_link_search_rejoin(&s, index, at(), at() + 60000 * (uint64_t)MS) == AA_OK);
     aa_lwip_mdns_stop(&rx);
-    CHECK(aa_lwip_mdns_query(&rx, 1000, 0) == AA_LWIP_MDNS_ARGUMENT);
+    CHECK(aa_lwip_mdns_query(&rx, 1000 * (uint64_t)MS, 0) == AA_LWIP_MDNS_ARGUMENT);
     start();
     CHECK(aa_lwip_mdns_query(&rx, 0, 0) == AA_LWIP_MDNS_ARGUMENT);
     // 1, 2, 4, 8 and 8 s apart, and nothing in between.
     const uint32_t gaps[] = {1000, 2000, 4000, 8000, 8000};
     CHECK(ask(0, AA_OK) == 1 && is_question(0, NULL));
     for (size_t i = 0; i < sizeof gaps / sizeof *gaps; ++i) {
-        CHECK(rx.next_query == clock_ms + gaps[i] && !ask(0, AA_OK));
+        CHECK(rx.next_query / MS == clock_ms + gaps[i] && !ask(0, AA_OK));
         clock_ms += gaps[i] - 1;
         CHECK(!ask(0, AA_OK));
         ++clock_ms;
@@ -202,32 +205,32 @@ static void queries(uint32_t index) {
     // Starting over, at most once a second.
     clock_ms += 300; CHECK(!ask(1, AA_OK) && !ask(1, AA_OK));
     clock_ms += 699; CHECK(!ask(1, AA_OK));
-    clock_ms += 1; CHECK(ask(0, AA_OK) == 1 && rx.next_query == clock_ms + 1000);
-    clock_ms += 1000; CHECK(ask(0, AA_OK) == 1 && rx.next_query == clock_ms + 2000);
+    clock_ms += 1; CHECK(ask(0, AA_OK) == 1 && rx.next_query / MS == clock_ms + 1000);
+    clock_ms += 1000; CHECK(ask(0, AA_OK) == 1 && rx.next_query / MS == clock_ms + 2000);
     // What is incomplete is asked for, soon, and a direct peer is not.
     s.peers.count = 3;
     s.peers.peer[0] = (aa_peer){.instance = "\1a"};
     s.peers.peer[1] = (aa_peer){.instance = "\1b", .host = "\1h", .port = 1};
     s.peers.peer[2] = (aa_peer){.has_ipv6 = 1};
-    CHECK(!ask(0, AA_OK) && rx.next_query == clock_ms + 1000);
+    CHECK(!ask(0, AA_OK) && rx.next_query / MS == clock_ms + 1000);
     clock_ms += 1000;
     CHECK(ask(0, AA_OK) == 3 && is_question(0, NULL) && is_question(1, &s.peers.peer[0]) && is_question(2, &s.peers.peer[1]));
     // Never without the link, on another one, after the end or after stop.
     clock_ms += 10000;
     netif_set_link_down(&nif); CHECK(!ask(0, AA_LINK_DOWN)); netif_set_link_up(&nif);
     netif_set_down(&nif); CHECK(!ask(0, AA_LINK_DOWN)); netif_set_up(&nif);
-    CHECK(aa_link_search_rejoin(&s, index, clock_ms, clock_ms + 20000) == AA_OK && !ask(1, AA_LINK_STALE));
+    CHECK(aa_link_search_rejoin(&s, index, at(), at() + 20000 * (uint64_t)MS) == AA_OK && !ask(1, AA_LINK_STALE));
     aa_lwip_mdns_stop(&rx); start();
     CHECK(ask(0, AA_OK) == 1); // a new search starts anew
     clock_ms += 20000;
     CHECK(!ask(0, AA_LINK_EXPIRED));
-    CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+    CHECK(aa_link_search_up(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK);
     aa_lwip_mdns_stop(&rx); start();
     CHECK(aa_link_search_down(&s, index) == AA_OK && !ask(0, AA_LINK_DOWN));
     aa_lwip_mdns_stop(&rx);
     CHECK(!ask(1, AA_LWIP_MDNS_ARGUMENT));
     timers(); // the group's reports
-    CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+    CHECK(aa_link_search_up(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK);
     start();
 }
 
@@ -235,7 +238,7 @@ int main(void) {
     lwip_init();
     CHECK(!netif_list && !udp_pcbs);
     uint32_t index = add();
-    CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+    CHECK(aa_link_search_up(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK);
     CHECK(!member());
     not_received();
 
@@ -254,7 +257,7 @@ int main(void) {
     received(sizeof FRAME, AA_OK); one_peer();
     const size_t splits[] = {HEADERS, HEADERS + 1, HEADERS + 50, sizeof FRAME - 1};
     for (size_t i = 0; i < sizeof splits / sizeof *splits; ++i) {
-        CHECK(aa_link_search_rejoin(&s, index, clock_ms, 1000000) == AA_OK);
+        CHECK(aa_link_search_rejoin(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK);
         aa_lwip_mdns_stop(&rx); start();
         received(splits[i], AA_OK); one_peer();
     }
@@ -264,7 +267,7 @@ int main(void) {
     puts("callback and discovery ok");
 
     // Rejoin: the old reception is stale until it is restarted.
-    CHECK(aa_link_search_rejoin(&s, index, clock_ms, 1000000) == AA_OK && !s.peers.count);
+    CHECK(aa_link_search_rejoin(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK && !s.peers.count);
     received(sizeof FRAME, AA_LINK_STALE);
     CHECK(!s.peers.count);
     CHECK(aa_lwip_mdns_start(&rx, &nif, &s, now, &clock_ms) == AA_LWIP_MDNS_ARGUMENT);
@@ -298,7 +301,7 @@ int main(void) {
         netif_remove(&nif);
         CHECK(!netif_list);
         index = add();
-        CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+        CHECK(aa_link_search_up(&s, index, at(), 1000000 * (uint64_t)MS) == AA_OK);
         start();
         received(sizeof FRAME, AA_OK); one_peer();
         netif_remove(&nif);

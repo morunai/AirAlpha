@@ -32,7 +32,7 @@ static size_t firmware_send(const uint8_t own[6], const aa_awdl_ibss_action *a, 
     const uint8_t *body = a ? a->body : e + ETHERNET;
     size_t length = a ? a->length : (size_t)(e[12] << 8 | e[13]);
     CHECK(a || n == ETHERNET + length);
-    CHECK(!a || (!memcmp(a->bssid, BSSID, 6) && a->channel == 44 && a->mhz == 5220));
+    CHECK(!a || (!memcmp(a->bssid, BSSID, 6) && a->channel == 44 && !a->dwell));
     air[0] = a ? ACTION : DATA; air[1] = 0; air[2] = 0x2c; air[3] = 0;
     memcpy(air + 4, a ? a->to : e, 6);
     memcpy(air + 10, a ? own : e + 6, 6);
@@ -220,12 +220,13 @@ static void case_codec(void) {
     memcpy(f + MAC, ACTION_HEAD, 7);
     for (int i = 7; i < 100; ++i) f[MAC + i] = (uint8_t)i;
     size_t n = MAC + 100;
-    static const struct { uint8_t channel; uint16_t mhz; } channels[] = {{6, 2437}, {44, 5220}, {149, 5745}};
+    static const uint8_t channels[] = {149, 44, 6};
     for (int i = 0; i < 3; ++i) {
         g = as_frame(f, n);
-        g.channel = channels[i].channel;
+        g.channel = channels[i];
+        memset(&a, GUARD, sizeof a);
         CHECK(aa_awdl_ibss_action_out(&g, &a) == 1 && !aa_awdl_ibss_data_out(&g, e));
-        CHECK(a.channel == g.channel && a.mhz == channels[i].mhz && a.length == 100);
+        CHECK(a.channel == channels[i] && !a.dwell && a.length == 100);
         CHECK(a.body == f + MAC && !memcmp(a.to, f + 4, 6) && !memcmp(a.bssid, BSSID, 6));
     }
     g.channel = 36; CHECK(!aa_awdl_ibss_action_out(&g, &a));

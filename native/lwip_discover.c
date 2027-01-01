@@ -4,53 +4,59 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { CONNECTING, HANDSHAKE, READING };     // phase
+enum { CONNECTING = AA_LWIP_DISCOVER_CONNECTING, HANDSHAKE = AA_LWIP_DISCOVER_HANDSHAKE,
+       READING = AA_LWIP_DISCOVER_READING };
 enum { NOTHING, READABLE, WRITABLE };        // wait
+enum { NAMED = 0, GOING = AA_TLS_DISCOVER_WANT_READ }; // instead of a reason to end
 
-static uint64_t clock_now(void *ctx) {
-    const aa_lwip_discover *d = ctx;
-    return d->config.now(d->config.ctx);
-}
+// Read it anew wherever a time is given to the search, which refuses one older than the latest it
+// was given. Nearly everything called here gives it one.
+static uint64_t clock_now(const aa_lwip_discover *d) { return d->config.now(d->config.ctx); }
+static uint64_t call_now(void *ctx) { return clock_now(((aa_lwip_discover_call *)ctx)->owner); }
 
-// aa_lwip_stream_check of the attempt.
+// aa_lwip_stream_check of an attempt.
 static int check(void *ctx, aa_link *current) {
-    const aa_lwip_discover *d = ctx;
+    const aa_lwip_discover_call *c = ctx;
     const aa_peers *peers;
-    uint64_t now = clock_now(ctx);
-    aa_link_search_current(d->config.search, now, &peers, current);
-    if (d->lost) return AA_LWIP_STREAM_CANCELLED;
-    return now >= d->deadline ? AA_LWIP_STREAM_TIMEOUT : 0;
+    uint64_t now = call_now(ctx);
+    aa_link_search_current(c->owner->config.search, now, &peers, current);
+    if (c->lost) return AA_LWIP_STREAM_CANCELLED;
+    return now >= c->deadline ? AA_LWIP_STREAM_TIMEOUT : 0;
 }
 
 static int anyone(const aa_lwip_discover *d) {
     return d->config.peer && !strcmp(d->config.peer, AA_TLS_ANYONE);
 }
 
-static int usable(const aa_peer *p) { return p->port && p->has_ipv6; }
+static unsigned port_of(const aa_peer *p) {
+    return aa_endpoint_is_direct(p) ? AA_ENDPOINT_DIRECT_PORT : p->port;
+}
+static int usable(const aa_peer *p) { return port_of(p) && p->has_ipv6; }
 
-// Whether DNS-SD has a receiver at this address, on any port if port is 0.
-static int advertised(const aa_lwip_discover *d, const uint8_t ipv6[16], unsigned port) {
-    const aa_peers *peers = &d->config.search->peers;
+// The first row at this address and port, or NULL.
+static const aa_peer *row_at(const aa_peers *peers, const uint8_t ipv6[16], unsigned port) {
     for (size_t i = 0; i < peers->count; ++i) {
         const aa_peer *p = &peers->peer[i];
-        if (usable(p) && !memcmp(p->ipv6, ipv6, 16) && (!port || p->port == port)) return 1;
+        if (usable(p) && port_of(p) == port && !memcmp(p->ipv6, ipv6, 16)) return p;
     }
-    return 0;
+    return NULL;
 }
 
+// Whether the peer should be asked: it is there, and no row has its name.
 static int waiting(const aa_lwip_discover *d, const aa_lwip_discover_slot *s) {
     uint8_t ipv6[16];
     aa_link_address(ipv6, s->mac);
-    return s->up && !s->found && s->tries < AA_LWIP_DISCOVER_TRIES &&
-           !advertised(d, ipv6, 0);
+    return s->up && !s->busy &&
+           !(s->found && row_at(&d->config.search->peers, ipv6, s->port));
 }
 
-// The slot of a direct peer that has answered, or NULL.
+// The slot of a peer that has answered at this address and port, or NULL.
 static const aa_lwip_discover_slot *answered(const aa_lwip_discover *d, const aa_peer *p) {
     for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
         uint8_t ipv6[16];
         aa_link_address(ipv6, d->slot[i].mac);
-        if (d->slot[i].found && !memcmp(p->ipv6, ipv6, 16)) return &d->slot[i];
+        if (d->slot[i].found && d->slot[i].port == port_of(p) && !memcmp(p->ipv6, ipv6, 16))
+            return &d->slot[i];
     }
     return NULL;
 }
@@ -58,99 +64,209 @@ static const aa_lwip_discover_slot *answered(const aa_lwip_discover *d, const aa
 static void host_text(char out[64], const aa_peer *p) {
     unsigned g[8];
     for (int i = 0; i < 8; ++i) g[i] = (unsigned)p->ipv6[2 * i] << 8 | p->ipv6[2 * i + 1];
-    unsigned port = aa_endpoint_is_direct(p) ? AA_ENDPOINT_DIRECT_PORT : p->port;
     if (g[1] | g[2] | g[3])
         snprintf(out, 64, "[%x:%x:%x:%x:%x:%x:%x:%x]:%u", g[0], g[1], g[2], g[3], g[4], g[5],
-                 g[6], g[7], port);
-    else snprintf(out, 64, "[%x::%x:%x:%x:%x]:%u", g[0], g[4], g[5], g[6], g[7], port);
+                 g[6], g[7], port_of(p));
+    else snprintf(out, 64, "[%x::%x:%x:%x:%x]:%u", g[0], g[4], g[5], g[6], g[7], port_of(p));
 }
 
-// Releases the connection. The row stays only if the peer has answered.
-static void end_attempt(aa_lwip_discover *d) {
-    if (!d->active) return;
-    d->active->due = clock_now(d) + AA_LWIP_DISCOVER_PAUSE * d->config.second;
-    aa_lwip_connect_cancel(&d->tcp);
-    aa_tls_client_free(d->ssl); // and its BIO
-    d->ssl = NULL;
-    aa_lwip_stream_close(&d->stream);
-    if (!d->active->found)
-        aa_link_search_forget(d->config.search, d->link, d->active->mac, 0);
-    d->active = NULL;
-    d->lost = 0;
+static void note(aa_lwip_discover *d, const aa_lwip_discover_call *c, int reason, int detail,
+                 uint64_t now) {
+    enum { N = AA_LWIP_DISCOVER_RECORDS };
+    aa_lwip_discover_record *r = NULL;
+    for (size_t k = 1; k <= N && k <= d->records && !r; ++k)
+        if (d->record[(d->records - k) % N].peer == c->slot->number)
+            r = &d->record[(d->records - k) % N];
+    if (!r || r->reason != reason || r->phase != c->phase || r->port != c->port ||
+        r->detail != detail) {
+        r = &d->record[d->records++ % N];
+        *r = (aa_lwip_discover_record){.peer = c->slot->number, .port = c->port,
+            .phase = (uint8_t)c->phase, .reason = reason, .detail = detail,
+            .first = c->started - d->started};
+    }
+    ++r->times;
+    r->last = now - d->started;
+    r->longest = LWIP_MAX(r->longest, now - c->started);
+}
+
+// How long an attempt may make no progress while others wait. Twice that if it has connected.
+static uint64_t turn(const aa_lwip_discover *d, const aa_lwip_discover_slot *s, int connected) {
+    return d->config.second * LWIP_MIN(AA_LWIP_DISCOVER_TURN * (1 + s->misses) << connected,
+                                       AA_LWIP_DISCOVER_ATTEMPT);
+}
+static uint64_t turn_ends(const aa_lwip_discover_call *c) {
+    return c->moved + turn(c->owner, c->slot, c->phase != CONNECTING);
+}
+
+// Releases the connection. A direct row stays only if the peer has answered.
+static void end_call(aa_lwip_discover *d, aa_lwip_discover_call *c, int reason, int detail) {
+    aa_lwip_discover_slot *s = c->slot;
+    if (!s) return;
+    uint64_t now = clock_now(d);
+    note(d, c, reason, detail, now);
+    aa_lwip_connect_cancel(&c->tcp);
+    aa_tls_client_free(c->ssl); // and its BIO
+    c->ssl = NULL;
+    aa_lwip_stream_close(&c->stream);
+    unsigned pause = AA_LWIP_DISCOVER_PAUSE;
+    if (reason == NAMED || (reason == AA_LWIP_STREAM_RESET && detail == ERR_RST &&
+                            c->phase == CONNECTING)) s->misses = 0;
+    else if (reason != AA_LWIP_DISCOVER_LOST) {
+        pause = s->misses < 2 ? 2u << s->misses : AA_LWIP_DISCOVER_PAUSE_MAX;
+        if (s->misses < UINT8_MAX) ++s->misses;
+    }
+    if (s->due) s->due = now + pause * d->config.second; // else it is new again
+    if (c->direct && reason != NAMED)
+        aa_link_search_forget(d->config.search, d->link, s->mac, 0);
+    s->busy = 0;
+    c->slot = NULL;
+    c->lost = 0;
     ERR_clear_error();
 }
 
+static void end_calls(aa_lwip_discover *d) {
+    for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i)
+        end_call(d, &d->call[i], AA_LWIP_DISCOVER_ENDED, 0);
+}
+
 static int finish(aa_lwip_discover *d, int status) {
-    end_attempt(d);
+    end_calls(d);
     aa_lwip_mdns_stop(&d->mdns);
     for (size_t i = 0; i < AA_MAX_PEERS; ++i)
         if (d->slot[i].found) aa_link_search_forget(d->config.search, d->link, d->slot[i].mac, 0);
     return d->status = status;
 }
 
-static void begin_attempt(aa_lwip_discover *d, uint64_t now) {
-    aa_lwip_discover_slot *s = NULL;
-    for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
-        aa_lwip_discover_slot *t = &d->slot[i];
-        if (waiting(d, t) && t->due <= now && (!s || t->due < s->due)) s = t;
+// Which port to ask next: each advertised one in turn, and then the usual one, so that a wrong
+// record for its address cannot hide a peer. Returns the row, or NULL for a direct one.
+static const aa_peer *choose(const aa_peers *peers, const uint8_t ipv6[16], unsigned tries) {
+    const aa_peer *found[AA_MAX_PEERS];
+    unsigned n = 0;
+    for (size_t i = 0; i < peers->count; ++i) {
+        const aa_peer *p = &peers->peer[i];
+        if (usable(p) && !memcmp(p->ipv6, ipv6, 16) && row_at(peers, ipv6, port_of(p)) == p)
+            found[n++] = p;
     }
-    if (!s) return;
-    aa_link_search *search = d->config.search;
-    if (aa_link_search_direct(search, d->link, now, s->mac) != AA_OK) {
-        s->due = now + d->config.second; // full
-        return;
-    }
-    d->active = s;
-    d->lost = 0;
-    ++s->tries;
-    ++d->attempts;
-    d->phase = CONNECTING;
-    d->deadline = LWIP_MIN(now + AA_LWIP_DISCOVER_ATTEMPT * d->config.second, d->config.until);
-    const size_t row = search->peers.count - 1;
-    host_text(d->host, &search->peers.peer[row]);
-    memset(&d->tcp, 0, sizeof d->tcp);
-    memset(&d->stream, 0, sizeof d->stream);
-    if (aa_endpoint_select(&d->endpoint, &search->peers, row, d->link, now, d->deadline) ||
-        aa_lwip_connect_start(&d->tcp, &d->endpoint, search, d->config.netif, clock_now, check, d,
-                              &d->stream) != AA_LWIP_CONNECT_PENDING) end_attempt(d);
+    unsigned k = tries % (n + !row_at(peers, ipv6, AA_ENDPOINT_DIRECT_PORT));
+    return k < n ? found[k] : NULL;
 }
 
-// At most one I/O operation. 0 if the attempt is over.
-static int go_on(aa_lwip_discover *d) {
-    BIO *bio;
-    if (d->phase == CONNECTING) {
-        int status = aa_lwip_connect_step(&d->tcp, &bio);
-        if (status != AA_LWIP_CONNECT_CONNECTED) return status == AA_LWIP_CONNECT_PENDING;
-        // No certificate of ours: it could be used to recognise the sender.
-        d->ssl = aa_tls_client_new_bio(bio, AA_TLS_ANYONE, NULL, 0);
-        d->phase = HANDSHAKE;
-        d->wait = NOTHING;
-        return d->ssl != NULL;
+static void begin_call(aa_lwip_discover *d, aa_lwip_discover_call *c, aa_lwip_discover_slot *s) {
+    aa_link_search *search = d->config.search;
+    uint64_t now = clock_now(d); // what came before may have given the search a later time
+    uint8_t ipv6[16];
+    aa_link_address(ipv6, s->mac);
+    s->found = 0;
+    const aa_peer *row = choose(&search->peers, ipv6, s->tries);
+    const int direct = !row || aa_endpoint_is_direct(row);
+    if (!row) {
+        if (aa_link_search_direct(search, d->link, now, s->mac) != AA_OK) {
+            s->due = now + d->config.second; // full
+            return;
+        }
+        row = &search->peers.peer[search->peers.count - 1];
     }
-    if (d->wait != NOTHING && !aa_lwip_stream_ready(&d->stream, d->wait == WRITABLE)) return 1;
-    if (d->phase == HANDSHAKE) switch (aa_tls_client_handshake(d->ssl)) {
-    case AA_TLS_CLIENT_WANT_READ: d->wait = READABLE; return 1;
-    case AA_TLS_CLIENT_WANT_WRITE: d->wait = WRITABLE; return 1;
+    ++s->tries;
+    ++d->attempts;
+    s->busy = 1;
+    c->owner = d;
+    c->slot = s;
+    c->lost = 0;
+    c->direct = (uint8_t)direct;
+    c->port = (uint16_t)port_of(row);
+    c->phase = CONNECTING;
+    c->started = c->moved = now;
+    c->deadline = LWIP_MIN(now + AA_LWIP_DISCOVER_ATTEMPT * d->config.second, d->config.until);
+    host_text(c->host, row);
+    memset(&c->tcp, 0, sizeof c->tcp);
+    memset(&c->stream, 0, sizeof c->stream);
+    int status = aa_endpoint_select(&c->endpoint, &search->peers,
+                                    (size_t)(row - search->peers.peer), d->link, now, c->deadline);
+    if (!status) status = aa_lwip_connect_start(&c->tcp, &c->endpoint, search, d->config.netif,
+                                                call_now, check, c, &c->stream);
+    if (status != AA_LWIP_CONNECT_PENDING) end_call(d, c, status, c->tcp.error);
+}
+
+// Starts what is due and has room. Who costs less time is first, but waiting counts as much.
+static void begin_calls(aa_lwip_discover *d) {
+    for (;;) {
+        uint64_t now = clock_now(d);
+        aa_lwip_discover_slot *s = NULL;
+        for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
+            aa_lwip_discover_slot *t = &d->slot[i];
+            if (waiting(d, t) && t->due <= now &&
+                (!s || t->due + turn(d, t, 0) < s->due + turn(d, s, 0))) s = t;
+        }
+        if (!s) return;
+        aa_lwip_discover_call *c = NULL;
+        for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i) {
+            aa_lwip_discover_call *k = &d->call[i];
+            if (!k->slot) { c = k; break; }
+            if (now >= turn_ends(k) && (!c || k->moved < c->moved)) c = k;
+        }
+        if (!c) return;
+        end_call(d, c, AA_LWIP_DISCOVER_YIELDED, 0);
+        begin_call(d, c, s);
+    }
+}
+
+static void move(aa_lwip_discover_call *c, int phase, int wait) {
+    c->phase = phase;
+    c->wait = wait;
+    c->moved = call_now(c);
+}
+
+// At most one I/O operation. GOING, or why the attempt is over.
+static int go_on(aa_lwip_discover_call *c) {
+    BIO *bio;
+    if (c->phase == CONNECTING) {
+        int status = aa_lwip_connect_step(&c->tcp, &bio);
+        if (status == AA_LWIP_CONNECT_PENDING) return GOING;
+        if (status != AA_LWIP_CONNECT_CONNECTED) return status;
+        // No certificate of ours: it could be used to recognise the sender.
+        c->ssl = aa_tls_client_new_bio(bio, AA_TLS_ANYONE, NULL, 0);
+        move(c, HANDSHAKE, NOTHING);
+        return c->ssl ? GOING : AA_LWIP_DISCOVER_TLS;
+    }
+    if (c->wait != NOTHING && !aa_lwip_stream_ready(&c->stream, c->wait == WRITABLE)) return GOING;
+    if (c->phase == HANDSHAKE) switch (aa_tls_client_handshake(c->ssl)) {
+    case AA_TLS_CLIENT_WANT_READ: c->wait = READABLE; return GOING;
+    case AA_TLS_CLIENT_WANT_WRITE: c->wait = WRITABLE; return GOING;
     case AA_TLS_CLIENT_READY:
         // Without a wait callback, as the request fits the empty send buffer.
-        aa_negotiation_init(&d->negotiation);
-        d->phase = READING;
-        d->wait = READABLE;
-        return aa_tls_discover_start(&d->discover, &d->negotiation, d->ssl, AA_TLS_ANYONE, d->host,
-                                     NULL, NULL);
-    default: return 0;
+        aa_negotiation_init(&c->negotiation);
+        move(c, READING, READABLE);
+        return aa_tls_discover_start(&c->discover, &c->negotiation, c->ssl, AA_TLS_ANYONE, c->host,
+                                     NULL, NULL) ? GOING : AA_LWIP_DISCOVER_TLS;
+    default: return AA_LWIP_DISCOVER_TLS;
     }
-    switch (aa_tls_discover_read(&d->discover)) {
-    case AA_TLS_DISCOVER_WANT_READ: d->wait = READABLE; return 1;
-    case AA_TLS_DISCOVER_WANT_WRITE: d->wait = WRITABLE; return 1;
-    case AA_TLS_DISCOVER_MORE: d->wait = NOTHING; return 1;
+    aa_tls_discover_status status = aa_tls_discover_read(&c->discover);
+    switch (status) {
+    case AA_TLS_DISCOVER_WANT_READ: c->wait = READABLE; return GOING;
+    case AA_TLS_DISCOVER_WANT_WRITE: c->wait = WRITABLE; return GOING;
+    case AA_TLS_DISCOVER_MORE: c->wait = NOTHING; return GOING;
     case AA_TLS_DISCOVER_DISCOVERED:
-        memcpy(d->active->name, d->negotiation.receiver_name, sizeof d->active->name);
-        memcpy(d->active->model, d->negotiation.receiver_model, sizeof d->active->model);
-        d->active->found = 1;
-        return 0;
-    default: return 0;
+        memcpy(c->slot->name, c->negotiation.receiver_name, sizeof c->slot->name);
+        memcpy(c->slot->model, c->negotiation.receiver_model, sizeof c->slot->model);
+        c->slot->port = c->port;
+        c->slot->found = 1;
+        return NAMED;
+    default: return (int)status;
     }
+}
+
+static void go_on_or_end(aa_lwip_discover *d, aa_lwip_discover_call *c) {
+    int reason = go_on(c), detail = 0;
+    if (reason == GOING) return;
+    if (c->phase == CONNECTING) detail = c->tcp.error;
+    else if (reason == AA_TLS_DISCOVER_REFUSED) detail = c->negotiation.http_status;
+    else if (reason == AA_LWIP_DISCOVER_TLS || reason == AA_TLS_DISCOVER_TRANSPORT) {
+        if (c->stream.status < 0) { // a broken connection has its own reason
+            reason = c->stream.status;
+            detail = c->stream.error;
+        }
+    }
+    end_call(d, c, reason, detail);
 }
 
 int aa_lwip_discover_step(aa_lwip_discover *d) {
@@ -168,7 +284,13 @@ int aa_lwip_discover_step(aa_lwip_discover *d) {
         !netif_is_up(d->config.netif) || !netif_is_link_up(d->config.netif))
         return finish(d, AA_LINK_DOWN);
 
-    if (d->active && (d->lost || now >= d->deadline)) end_attempt(d);
+    for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i) {
+        aa_lwip_discover_call *c = &d->call[i];
+        if (c->lost) end_call(d, c, AA_LWIP_DISCOVER_LOST, 0);
+        else if (now >= c->deadline)
+            end_call(d, c, now >= d->config.until ? AA_LWIP_DISCOVER_ENDED :
+                                                    AA_LWIP_STREAM_TIMEOUT, 0);
+    }
     if (now >= d->config.until) d->status = AA_LWIP_DISCOVER_LISTENING;
     if (d->status != AA_LWIP_DISCOVER_LOOKING) return d->status;
     for (size_t i = 0; i < AA_MAX_PEERS; ++i)
@@ -178,8 +300,9 @@ int aa_lwip_discover_step(aa_lwip_discover *d) {
     d->fresh = 0;
     if (status != AA_OK && status != AA_LWIP_MDNS_MEMORY) return finish(d, status);
     if (!anyone(d)) return d->status;
-    if (!d->active) begin_attempt(d, now);
-    else if (!go_on(d)) end_attempt(d);
+    for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i)
+        if (d->call[i].slot) go_on_or_end(d, &d->call[i]);
+    begin_calls(d);
     return d->status;
 }
 
@@ -191,8 +314,11 @@ int aa_lwip_discover_start(aa_lwip_discover *d, const aa_lwip_discover_config *c
     d->config = *config;
     d->attempts = 0;
     d->fresh = 0;
+    d->records = 0;
+    d->started = config->now(config->ctx);
     for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
-        aa_lwip_discover_slot s = {.up = d->slot[i].up, .used = d->slot[i].up};
+        aa_lwip_discover_slot s = {.up = d->slot[i].up, .used = d->slot[i].up,
+                                   .number = d->slot[i].number};
         memcpy(s.mac, d->slot[i].mac, sizeof s.mac);
         d->slot[i] = s;
     }
@@ -203,67 +329,109 @@ int aa_lwip_discover_start(aa_lwip_discover *d, const aa_lwip_discover_config *c
     return aa_lwip_discover_step(d);
 }
 
+// A slot for a new peer, or NULL.
+static aa_lwip_discover_slot *room(aa_lwip_discover *d) {
+    aa_lwip_discover_slot *gone = NULL, *silent = NULL;
+    for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
+        aa_lwip_discover_slot *s = &d->slot[i];
+        if (!s->used) return s;
+        if (s->busy) continue;
+        if (!s->up) gone = !gone || s->left < gone->left ? s : gone;
+        else if (!s->found && s->misses >= 3 && (!silent || s->misses > silent->misses)) silent = s;
+    }
+    if (!gone) ++d->ignored; // somebody
+    return gone ? gone : silent;
+}
+
 void aa_lwip_discover_peer(aa_lwip_discover *d, int kind, const uint8_t mac[6]) {
     if (!d || !mac || (kind != AA_AWDL_PEER_UP && kind != AA_AWDL_PEER_DOWN)) return;
-    aa_lwip_discover_slot *s = NULL, *room = NULL;
-    for (size_t i = 0; i < AA_MAX_PEERS; ++i) {
-        aa_lwip_discover_slot *t = &d->slot[i];
-        if (t->used && !memcmp(t->mac, mac, sizeof t->mac)) s = t;
-        // One that was tried stays, so that coming back gives no further attempts.
-        if (!t->used || (!t->up && !t->tries)) room = t;
-    }
+    aa_lwip_discover_slot *s = NULL;
+    for (size_t i = 0; i < AA_MAX_PEERS; ++i)
+        if (d->slot[i].used && !memcmp(d->slot[i].mac, mac, sizeof d->slot[i].mac)) s = &d->slot[i];
     if (kind == AA_AWDL_PEER_DOWN) {
-        if (s) s->up = s->found = 0;
-        if (s && s == d->active) d->lost = 1;
-        if (d->status > 0) aa_link_search_forget(d->config.search, d->link, mac, 1);
+        int kept = d->status > 0 && aa_link_search_forget(d->config.search, d->link, mac, 1);
+        if (!s) return;
+        s->up = 0;
+        s->found = s->found && kept;
+        s->left = ++d->losses;
+        for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i)
+            if (d->call[i].slot == s) d->call[i].lost = 1;
         return;
     }
+    if (d->status > 0) aa_link_search_back(d->config.search, d->link, mac);
     d->fresh = 1;
     if (!s) {
-        if (!room) {
-            ++d->ignored;
-            return;
-        }
-        s = room;
-        *s = (aa_lwip_discover_slot){.used = 1};
+        s = room(d);
+        if (!s) return;
+        *s = (aa_lwip_discover_slot){.used = 1, .number = ++d->numbers};
         memcpy(s->mac, mac, sizeof s->mac);
     }
+    if (!s->up) s->due = s->misses = 0;
     s->up = 1;
-    if (!s->tries) s->due = 0;
 }
 
 uint64_t aa_lwip_discover_deadline(const aa_lwip_discover *d) {
     if (!d || d->status <= 0) return UINT64_MAX;
     if (d->status != AA_LWIP_DISCOVER_LOOKING) return d->config.search->deadline;
-    if (d->fresh || d->lost || (d->active && d->phase != CONNECTING && d->wait == NOTHING)) return 0;
+    if (d->fresh) return 0;
     uint64_t at = LWIP_MIN(d->config.until, d->config.search->deadline);
     at = LWIP_MIN(at, d->mdns.next_query);
-    if (d->active) return LWIP_MIN(at, d->deadline);
+    uint64_t room = UINT64_MAX; // when a call is free for somebody who waits
+    for (int i = 0; i < AA_LWIP_DISCOVER_CALLS; ++i) {
+        const aa_lwip_discover_call *c = &d->call[i];
+        if (!c->slot) { room = 0; continue; }
+        if (c->lost || (c->phase != CONNECTING && c->wait == NOTHING)) return 0;
+        at = LWIP_MIN(at, c->deadline);
+        room = LWIP_MIN(room, turn_ends(c));
+    }
     for (size_t i = 0; i < AA_MAX_PEERS && anyone(d); ++i)
-        if (waiting(d, &d->slot[i])) at = LWIP_MIN(at, d->slot[i].due);
+        if (waiting(d, &d->slot[i])) at = LWIP_MIN(at, LWIP_MAX(room, d->slot[i].due));
     return at;
+}
+
+// Whether row i is listed. *s has its name, or is NULL.
+static int listed(const aa_lwip_discover *d, size_t i, const aa_lwip_discover_slot **s) {
+    const aa_peers *peers = &d->config.search->peers;
+    const aa_peer *p = &peers->peer[i];
+    if (!usable(p)) return 0;
+    *s = answered(d, p);
+    if (aa_endpoint_is_direct(p) && !*s) return 0;
+    // The same address and port only once, and rather by DNS-SD.
+    for (size_t k = 0; k < peers->count; ++k) {
+        const aa_peer *q = &peers->peer[k];
+        if (k == i || !usable(q) || port_of(q) != port_of(p) ||
+            memcmp(q->ipv6, p->ipv6, 16)) continue;
+        if (aa_endpoint_is_direct(p) || (k < i && !aa_endpoint_is_direct(q))) return 0;
+    }
+    return 1;
 }
 
 int aa_lwip_discover_entry(const aa_lwip_discover *d, size_t index, aa_lwip_receiver *entry) {
     if (!d || !entry || d->status <= 0) return 0;
     const aa_peers *peers = &d->config.search->peers;
-    for (size_t i = 0; i < peers->count; ++i) {
-        const aa_peer *p = &peers->peer[i];
-        const aa_lwip_discover_slot *s = NULL;
-        if (aa_endpoint_is_direct(p)) {
-            s = answered(d, p);
-            if (!s || advertised(d, p->ipv6, AA_ENDPOINT_DIRECT_PORT)) continue;
-        } else if (!usable(p)) continue;
-        if (index--) continue;
-        *entry = (aa_lwip_receiver){.peer = *p};
-        host_text(entry->host, p);
-        if (s) {
-            memcpy(entry->name, s->name, sizeof entry->name);
-            memcpy(entry->model, s->model, sizeof entry->model);
-        }
-        return 1;
+    const aa_lwip_discover_slot *s, *other;
+    size_t i = 0;
+    while (i < peers->count && (!listed(d, i, &s) || index--)) ++i;
+    if (i >= peers->count) return 0;
+    *entry = (aa_lwip_receiver){.peer = peers->peer[i]};
+    host_text(entry->host, &entry->peer);
+    if (s) {
+        memcpy(entry->name, s->name, sizeof entry->name);
+        memcpy(entry->model, s->model, sizeof entry->model);
     }
-    return 0;
+    for (size_t k = 0; k < peers->count; ++k)
+        if (k != i && listed(d, k, &other) && !strcmp(entry->name, other ? other->name : ""))
+            entry->same_name = 1;
+    return 1;
+}
+
+int aa_lwip_discover_log(const aa_lwip_discover *d, size_t index, aa_lwip_discover_record *record) {
+    enum { N = AA_LWIP_DISCOVER_RECORDS };
+    if (!d || !record) return 0;
+    size_t first = d->records > N ? d->records - N : 0;
+    if (index >= d->records - first) return 0;
+    *record = d->record[(first + index) % N];
+    return 1;
 }
 
 int aa_lwip_discover_select(aa_lwip_discover *d, const aa_lwip_receiver *entry,
@@ -286,7 +454,8 @@ int aa_lwip_discover_select(aa_lwip_discover *d, const aa_lwip_receiver *entry,
     status = aa_endpoint_select(e, &shown, 0, d->link, now, deadline);
     if (!status) status = aa_endpoint_use(e, peers, link, now, &to);
     if (status) return status;
-    end_attempt(d);
+    end_calls(d);
+    aa_link_search_keep(d->config.search, e, AA_LWIP_DISCOVER_RETURN * d->config.second);
     d->status = AA_LWIP_DISCOVER_LISTENING;
     return AA_ENDPOINT_OK;
 }
