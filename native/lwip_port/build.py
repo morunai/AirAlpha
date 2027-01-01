@@ -28,7 +28,7 @@ SOURCES = """core/def.c core/inet_chksum.c core/init.c core/ip.c core/mem.c core
 # All that the objects may need from outside. Anything else, such as rand or printf, means
 # that a default of lwIP came back.
 IMPORTS = set("""abort clock_gettime memcmp memcpy memmove memset pthread_self strlen strncmp
-    strtol RAND_bytes __stack_chk_fail __stack_chk_guard""".split())
+    strtol OPENSSL_init_crypto RAND_bytes __stack_chk_fail __stack_chk_guard""".split())
 EXPORTS = {"aa_lwip_init", "aa_lwip_random", "aa_lwip_check_owner", "aa_lwip_fail"}
 NAME = "libairalpha-lwip-reference.so"
 CFLAGS = """--target=aarch64-unknown-linux-gnu -march=armv8-a -std=c11 -fPIC -O2
