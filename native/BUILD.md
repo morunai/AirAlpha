@@ -3,9 +3,9 @@
 `make` builds the offline modules only. It needs no target files.
 
 `make tls-aarch64` is opt-in. It compiles the seven TLS modules, `send_photo`,
-`verified_source`, `endpoint_connect` and the same offline modules into
-`$(BUILD)/tls-aarch64/libairalpha-tls.a`. `endpoint_connect` uses POSIX sockets, so it is
-only in this hosted build, not in `make`:
+`verified_source`, `endpoint_connect`, `endpoint_tls` and the same offline modules into
+`$(BUILD)/tls-aarch64/libairalpha-tls.a`. `endpoint_connect` and `endpoint_tls` use POSIX
+sockets, so they are only in this hosted build, not in `make`:
 
 ```sh
 make tls-aarch64 BUILD=/abs/out \
@@ -31,7 +31,7 @@ After a failed run, ignore any library left by an earlier successful one.
 
 ## Reference shared library
 
-`link_reference.py` is opt-in and separate from `make`. It links the 20 objects
+`link_reference.py` is opt-in and separate from `make`. It links the 21 objects
 from `make tls-aarch64` with static OpenSSL into a generic AArch64 glibc shared
 library. This shows that the link closes against an older glibc. It needs
 Python 3.9 or later and takes only existing files:
@@ -50,7 +50,7 @@ python3 native/link_reference.py \
 
 | Input | Must contain |
 | --- | --- |
-| `--objects` | The 20 `.o` files, built with headers from the same OpenSSL release |
+| `--objects` | The 21 `.o` files, built with headers from the same OpenSSL release |
 | `--openssl-lib` | `libssl.a` and `libcrypto.a`, position-independent |
 | `--glibc-runtime` | `libc`, `libpthread`, `libdl`, `libm` and the loader, named `libc.so.6` or `libc-2.N.so` and so on |
 | `--glibc-dev` | `crti.o`, `crtn.o`, `libc_nonshared.a`, and `libpthread_nonshared.a` if the release has it |
