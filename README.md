@@ -43,7 +43,9 @@ For a single JPEG and a preselected, verified peer, [aa_send_photo](native/send_
 
 For lower-level photo uploads, use `aa_tls_photo_send` from `native/tls_photo.h`. It checks consent against the session held by the writer. Passing a separate session and an opaque writer to the generic transfer function can send a photo to the wrong connection.
 
-By default the TLS adapter requires an expected peer identity and a trusted certificate chain. Stock iPhones are not known to present such a certificate. `AA_TLS_ANYONE` in `native/tls_session.h` is an opt-in for AirDrop's Everyone mode. It encrypts the transfer but does not authenticate the receiver, so anyone in radio range could pose as the intended iPhone. The sender must still confirm, the receiver must still accept, and the key must stay the same from discovery to upload. It has been tested only against a local OpenSSL server, never an iPhone. The AArch64 archive excludes this adapter.
+By default the TLS adapter requires an expected peer identity and a trusted certificate chain. Stock iPhones are not known to present such a certificate. `AA_TLS_ANYONE` in `native/tls_session.h` is an opt-in for AirDrop's Everyone mode. It encrypts the transfer but does not authenticate the receiver, so anyone in radio range could pose as the intended iPhone. The sender must still confirm, the receiver must still accept, and the key must stay the same from discovery to upload. It has been tested only against a local OpenSSL server, never an iPhone. An iPhone that uses another key for its second connection would be refused. The AArch64 archive excludes this adapter.
+
+`native/test_interop_owly.py --owly-root DIR` checks our requests and archive against the independent [owly](https://github.com/t4t5/owly) receiver code. Owly is not included. Passing does not show that an iPhone accepts them.
 
 ## References
 
