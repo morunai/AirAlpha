@@ -1,6 +1,8 @@
 # Native builds
 
-`make` builds the offline modules only. It needs no target files.
+`make` builds the offline modules only. It needs no target files. They include `mdns_input`,
+which checks datagrams that a userspace IPv6 stack has already decoded and, unlike
+`mdns_rx`, needs no system headers.
 
 `make tls-aarch64` is opt-in. It compiles the seven TLS modules, `send_photo`,
 `verified_source`, `endpoint_connect`, `endpoint_tls`, `endpoint_send`,
@@ -34,7 +36,7 @@ After a failed run, ignore any library left by an earlier successful one.
 
 ## Reference shared library
 
-`link_reference.py` is opt-in and not part of plain `make`. It links the 26 objects
+`link_reference.py` is opt-in and not part of plain `make`. It links the 27 objects
 from `make tls-aarch64` with static OpenSSL into a generic AArch64 glibc shared
 library. This shows that the link closes against an older glibc. It needs
 Python 3.9 or later and takes only existing files.
@@ -72,7 +74,7 @@ python3 native/link_reference.py \
 
 | Input | Must contain |
 | --- | --- |
-| `--objects` | Exactly the 26 `.o` files, built with headers from the same OpenSSL release |
+| `--objects` | Exactly the 27 `.o` files, built with headers from the same OpenSSL release |
 | `--openssl-lib` | `libssl.a` and `libcrypto.a`, position-independent |
 | `--glibc-runtime` | `libc`, `libpthread`, `libdl`, `libm` and the loader, named `libc.so.6` or `libc-2.N.so` and so on |
 | `--glibc-dev` | `crti.o`, `crtn.o`, `libc_nonshared.a`, and `libpthread_nonshared.a` if the release has it |
