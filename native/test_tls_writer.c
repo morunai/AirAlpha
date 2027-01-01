@@ -211,6 +211,163 @@ static void write_errors(int version) {
     finish(c.l);
 }
 
+enum { READY = 0, GIVE_UP = 1 };
+
+// Stands in for poll with a deadline, counted in calls instead of time.
+typedef struct {
+    conn *c;
+    int calls, deadline;      // gives up at this call, 0 for never
+    int idle;                 // early calls that leave the transport full
+    int want_read;            // make the BIO ask for reading instead
+    void (*event)(conn *);    // runs in the first call
+    int broken;               // BIO writes fail for good, without a retry flag
+    int attempts;             // BIO writes since the last call
+    size_t total;
+    uint8_t all[2 * BIG];     // what the server decrypted
+} peer_;
+static peer_ q;
+
+static long watch(BIO *b, int oper, const char *p, size_t len, int argi, long argl, int ret,
+                  size_t *processed) {
+    (void)p; (void)len; (void)argi; (void)argl; (void)processed;
+    if (oper == BIO_CB_WRITE) ++q.attempts;
+    if (oper == BIO_CB_WRITE && q.broken) {
+        BIO_clear_retry_flags(b);
+        return -1;
+    }
+    if (oper == (BIO_CB_WRITE | BIO_CB_RETURN) && q.want_read && BIO_should_write(b)) {
+        BIO_clear_retry_flags(b);
+        BIO_set_retry_read(b);
+    }
+    return ret;
+}
+
+static void drain(void) {
+    size_t n = receive(q.c->l.server);
+    CHECK(n <= sizeof q.all - q.total);
+    memcpy(q.all + q.total, got, n);
+    q.total += n;
+}
+
+static int wait_(void *ctx, int writable) {
+    CHECK(ctx == &q && writable == !q.want_read);
+    CHECK(!BIO_ctrl_get_write_guarantee(SSL_get_wbio(q.c->l.client))); // only when full
+    ++q.calls;
+    // One attempt for each wait that changed nothing.
+    if (q.calls > 1 && q.calls <= q.idle + 1) CHECK(q.attempts == 1);
+    q.attempts = 0;
+    // The writer is busy, nothing can get between the pieces of the pending write.
+    CHECK(aa_tls_write(&q.c->w, data, 1) && !aa_tls_writer_set_wait(&q.c->w, NULL, NULL));
+    CHECK(!q.attempts);
+    if (q.calls == q.deadline) return GIVE_UP;
+    if (q.calls == 1 && q.event) q.event(q.c);
+    if (q.calls > q.idle) drain();
+    ERR_raise(ERR_LIB_USER, 1); // must not disturb the next attempt
+    return READY;
+}
+
+static void waiting(conn *c) {
+    memset(&q, 0, sizeof q);
+    q.c = c;
+    BIO_set_callback_ex(SSL_get_wbio(c->l.client), watch);
+    CHECK(aa_tls_writer_set_wait(&c->w, wait_, &q));
+}
+
+static void early_reply(conn *c) {
+    CHECK(SSL_write(c->l.server, "early", 5) == 5);
+    CHECK(receive(c->l.client) == 5 && !memcmp(got, "early", 5));
+}
+
+static void peer_closes(conn *c) {
+    unsigned char byte;
+    SSL_shutdown(c->l.server);
+    CHECK(SSL_read(c->l.client, &byte, 1) <= 0);
+}
+
+static void pipe_breaks(conn *c) { (void)c; q.broken = 1; }
+
+static void new_pin(conn *c) { c->w.session.peer_key[0] ^= 1; } // as if another peer
+
+static void backpressure(int version) {
+    static const size_t sizes[] = {1000, 20000};
+    for (int i = 0; i < 8; ++i) {
+        size_t size = sizes[i & 1];
+        conn c = start(version, size);
+        if (i & 2) SSL_set_mode(c.l.client, SSL_MODE_ENABLE_PARTIAL_WRITE);
+        waiting(&c);
+        q.want_read = i >> 2;
+        q.idle = 3;
+        q.event = early_reply;
+        ERR_raise(ERR_LIB_USER, 1);
+        CHECK(!aa_tls_write(&c.w, data, BIG) && !ERR_peek_error());
+        drain();
+        CHECK(q.total == BIG && !memcmp(q.all, data, BIG));
+        // Every later wait follows a whole BIO of ciphertext.
+        CHECK(q.calls > 3 && (size_t)q.calls <= 3 + (BIG + 7 * 64) / size + 1);
+        // Same session, still usable, and no wait while there is room.
+        aa_session s;
+        int calls = q.calls;
+        CHECK(aa_tls_session(c.l.client, PEER, HOST, &s) && s.id == c.s.id);
+        CHECK(!aa_tls_write(&c.w, data, 100) && q.calls == calls);
+        CHECK(receive(c.l.server) == 100 && !memcmp(got, data, 100));
+        finish(c.l);
+    }
+
+    // Many writes of an upload, some of them ending with the BIO almost full.
+    static upload u;
+    conn c = start(version, 1000);
+    memset(&u, 0, sizeof u);
+    u.w = &c.w;
+    waiting(&c);
+    CHECK(!aa_upload("TEST.JPG", BIG, &u, source, sink));
+    drain();
+    CHECK(q.calls && u.copied == aa_body_size("TEST.JPG", BIG));
+    CHECK(q.total == u.copied && !memcmp(q.all, u.copy, u.copied));
+    finish(c.l);
+
+    // Without the callback WANT_WRITE is terminal again.
+    c = start(version, 1000);
+    waiting(&c);
+    CHECK(aa_tls_writer_set_wait(&c.w, NULL, NULL));
+    CHECK(aa_tls_write(&c.w, data, BIG) && !q.calls);
+    CHECK(!aa_tls_writer_set_wait(&c.w, wait_, &q) && !aa_tls_writer_set_wait(NULL, wait_, &q));
+    finish(c.l);
+}
+
+// The write failed after the given number of waits. Nothing more may follow.
+static void aborted(conn *c, int calls) {
+    CHECK(aa_tls_write(&c->w, data, BIG) && !ERR_peek_error() && q.calls == calls);
+    drain();
+    CHECK(q.total < BIG && !memcmp(q.all, data, q.total) && !wire(c->l));
+    q.attempts = 0;
+    spent(c);
+    CHECK(q.calls == calls && !q.attempts && !receive(c->l.server));
+}
+
+static void gives_up(int version) {
+    static const int deadlines[] = {1, 2, 5};
+    for (int i = 0; i < 6; ++i) {
+        conn c = start(version, 20000);
+        waiting(&c);
+        q.deadline = deadlines[i % 3];
+        q.want_read = i / 3;
+        aborted(&c, q.deadline);
+        CHECK(q.total >= 16384);
+        early_reply(&c); // can still be read
+        finish(c.l);
+    }
+    // The transport has room again in these, and still the write must not go on.
+    static void (*const events[])(conn *) = {peer_closes, pipe_breaks, new_pin};
+    for (size_t i = 0; i < sizeof events / sizeof *events; ++i) {
+        conn c = start(version, 20000);
+        waiting(&c);
+        q.event = events[i];
+        aborted(&c, 1);
+        CHECK(q.total == 16384);
+        finish(c.l);
+    }
+}
+
 int main(void) {
     CHECK(OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL));
     puts(OpenSSL_version(OPENSSL_VERSION));
@@ -224,7 +381,9 @@ int main(void) {
         pins(v);
         closed(v);
         write_errors(v);
-        printf("%s: round trip, pins, closed, write errors\n",
+        backpressure(v);
+        gives_up(v);
+        printf("%s: round trip, pins, closed, write errors, backpressure, timeout\n",
                v == TLS1_3_VERSION ? "TLS 1.3" : "TLS 1.2");
     }
     identity all[] = {ca, good};
