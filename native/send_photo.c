@@ -6,6 +6,7 @@ typedef struct {
     aa_send_stop stop; // first reason to give up that a callback gave
     aa_tls_reply *early; // only during /Upload
     aa_reply *reply;
+    int uploading; // the first write of /Upload was let through
 } control;
 
 static int give_up(control *c, int answer) {
@@ -23,16 +24,33 @@ static int paused(control *c, int writable) {
     return give_up(c, c->req->wait(c->req->ctx, writable));
 }
 
+// One read that does not block. Returns 1 if there is no point in writing on:
+// rejected, closed or broken.
+static int read_early(control *c) {
+    aa_tls_reply_status s = aa_tls_reply_read(c->early, c->reply);
+    return s != AA_TLS_REPLY_WANT_READ && s != AA_TLS_REPLY_WANT_WRITE;
+}
+
 // aa_tls_wait for all three requests.
 static int write_wait(void *ctx, int writable) {
     control *c = ctx;
     int no = paused(c, writable) || stopped(c);
-    if (c->early) {
-        aa_tls_reply_status s = aa_tls_reply_read(c->early, c->reply);
-        // Rejected, closed or broken. There is no point in writing on.
-        if (s != AA_TLS_REPLY_WANT_READ && s != AA_TLS_REPLY_WANT_WRITE) no = 1;
-    }
+    if (c->early && read_early(c)) no = 1;
     return no;
+}
+
+// aa_tls_check for /Upload, whose transport may never have to wait.
+static int upload_check(void *ctx) {
+    control *c = ctx;
+    // upload() has just checked. Giving up here would report an upload that was
+    // never started as AA_SEND_UNKNOWN.
+    if (!c->uploading) {
+        c->uploading = 1;
+        return 0;
+    }
+    if (!stopped(c)) return 0;
+    read_early(c); // a rejection that is already here still counts
+    return 1;
 }
 
 static aa_tls_discover_status read_discover(control *c, aa_tls_discover *d) {
@@ -76,6 +94,7 @@ static void upload(control *c, aa_photo_transfer *t, aa_send_result *out) {
     if (stopped(c) || !aa_tls_session(q->ssl, q->peer, q->host, &session) ||
         !aa_tls_writer_init(&writer, q->ssl, q->peer, &session) ||
         !aa_tls_writer_set_wait(&writer, write_wait, c) ||
+        !aa_tls_writer_set_check(&writer, upload_check, c) ||
         !aa_tls_reply_open(&r, q->ssl, q->peer, &session)) {
         aa_photo_transfer_abort(t);
         return;

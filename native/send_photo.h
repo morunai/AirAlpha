@@ -92,8 +92,10 @@ typedef struct {
     // the whole call. Never return AA_SEND_GO without readiness, or this spins.
     int (*wait)(void *ctx, int writable);
     // Same answer at once, without blocking. Called before each request, before each
-    // read and after each wait. While the transport takes data without blocking,
-    // nothing is called, so a cancel can go unnoticed until the request is written.
+    // read, after each wait, and during /Upload before each write of at most 4 KiB of
+    // JPEG, also when the transport takes everything without blocking. That is several
+    // thousand calls for a large photo, so keep it cheap. /Discover and /Ask are short
+    // and are checked inside only when they have to wait.
     int (*check)(void *ctx);
     void *ctx;
 } aa_send_request;
@@ -113,7 +115,11 @@ typedef struct {
 // receiver accepted, but before /Upload, still sends no photo byte.
 //
 // During /Upload every wait is followed by one read that does not block, also when
-// the wait gave up, so an early rejection stops the upload and is reported.
+// the wait gave up, so an early rejection stops the upload and is reported. A check
+// that gives up between two writes is followed by one such read too. Nothing more of
+// the photo is written then, and the outcome is AA_SEND_UNKNOWN at AA_SEND_AT_UPLOAD
+// unless that read found a rejection. While nothing waits and no check gives up, an
+// early rejection is noticed only after the last byte.
 //
 // Never frees ssl or closes its transport. Unless the outcome is ACKNOWLEDGED, or
 // stage is AA_SEND_AT_START, ssl is marked as shut down: all aa_tls_* functions refuse

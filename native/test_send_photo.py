@@ -1,11 +1,14 @@
 """Run with python3 native/test_send_photo.py on macOS with Homebrew openssl@3.
 
 In-memory TLS only, no network or device I/O. Builds in a new airalpha-send-photo.*
-directory in the project and leaves it there, with the JPEG and the received requests.
+directory in the project and leaves it there, with the JPEGs and the received requests.
+An argument, plain or UBSan, runs only that build, so that both can run at once.
 """
 import ast
+import hashlib
 import plistlib
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -28,14 +31,21 @@ def borrow(file, name, **scope):
 
 
 jpeg = borrow("test_tls_transaction.py", "tiny_jpeg")()
-check_requests = borrow("test_photo_transfer.py", "check_requests",
-                        plistlib=plistlib, JPEG=jpeg, SIZE=len(jpeg))
+# About 13 MB, many dvzip blocks. Only its markers are real, nothing decodes it.
+large = b"\xff\xd8" + hashlib.shake_256(b"airalpha").digest(13_000_001) + b"\xff\xd9"
+check_requests, check_large = (
+    borrow("test_photo_transfer.py", "check_requests", plistlib=plistlib, JPEG=j, SIZE=len(j))
+    for j in (jpeg, large))
 tmp = Path(tempfile.mkdtemp(prefix="airalpha-send-photo.", dir=HERE.parent))
 print(tmp, flush=True)
 photo = tmp / "photo.jpg"
 photo.write_bytes(jpeg)
+large_photo = tmp / "large.jpg"
+large_photo.write_bytes(large)
 for name, extra in (("plain", []), ("UBSan", ["-fsanitize=undefined",
                                             "-fno-sanitize-recover=all"])):
+    if sys.argv[1:] and name not in sys.argv[1:]:
+        continue
     print(name, flush=True)
     exe, received = tmp / name, tmp / f"{name}-received"
     received.mkdir()
@@ -43,7 +53,7 @@ for name, extra in (("plain", []), ("UBSan", ["-fsanitize=undefined",
                     "-I", SSL / "include", *SOURCES,
                     SSL / "lib/libssl.dylib", SSL / "lib/libcrypto.dylib", "-o", exe],
                    check=True, timeout=120)
-    subprocess.run([exe, photo, received], check=True, timeout=120)
+    subprocess.run([exe, photo, received, large_photo], check=True, timeout=120)
     for version in ("303", "304"):
         discover, ask, upload = ((received / f"{version}-{part}").read_bytes()
                                  for part in ("discover", "ask", "upload"))
@@ -51,4 +61,7 @@ for name, extra in (("plain", []), ("UBSan", ["-fsanitize=undefined",
         assert head.startswith(b"POST /Discover ") and plistlib.loads(body) == {}
         print(f"{version}: ", end="", flush=True)
         check_requests(ask, upload)
+        print(f"{version}: ", end="", flush=True)
+        check_large((received / f"{version}-large-ask").read_bytes(),
+                    (received / f"{version}-large-upload").read_bytes())
 print("PASS")

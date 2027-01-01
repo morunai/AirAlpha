@@ -28,6 +28,18 @@ int aa_tls_writer_set_wait(aa_tls_writer *w, aa_tls_wait wait, void *ctx) {
     return 1;
 }
 
+int aa_tls_writer_set_check(aa_tls_writer *w, aa_tls_check check, void *ctx) {
+    if (!w || !w->open) return 0;
+    w->check = check;
+    w->check_ctx = ctx;
+    return 1;
+}
+
+// Nobody may complete an unfinished record or request, or start over on this connection.
+static void end_sending(SSL *ssl) {
+    SSL_set_shutdown(ssl, SSL_get_shutdown(ssl) | SSL_SENT_SHUTDOWN);
+}
+
 // SSL_write_ex failed. Returns 1 if the same call may be made again.
 static int ready(aa_tls_writer *w) {
     if (!w->wait) return 0;
@@ -42,7 +54,13 @@ int aa_tls_write(void *writer, const uint8_t *p, size_t n) {
     aa_tls_writer *w = writer;
     if (!w || !w->open) return -1;
     w->open = 0; // stays so on every path but success
-    if ((!p && n) || !same_connection(w->ssl, w->peer, &w->session)) return -1;
+    if (!p && n) return -1;
+    if (n && w->check && w->check(w->check_ctx)) {
+        end_sending(w->ssl);
+        return -1;
+    }
+    // After the check, which may have read a close_notify.
+    if (!same_connection(w->ssl, w->peer, &w->session)) return -1;
     // Leave no errors behind, SSL_get_error for a later read uses the same queue.
     ERR_set_mark();
     while (n) {
@@ -52,9 +70,7 @@ int aa_tls_write(void *writer, const uint8_t *p, size_t n) {
         int ok = SSL_write_ex(w->ssl, p, n, &done);
         if (ok != 1 && ready(w)) continue; // p and n unchanged, as OpenSSL requires
         if (ok != 1 || !done || done > n) {
-            // OpenSSL may hold an unfinished record. Nobody may complete it or
-            // start over on this connection.
-            SSL_set_shutdown(w->ssl, SSL_get_shutdown(w->ssl) | SSL_SENT_SHUTDOWN);
+            end_sending(w->ssl); // OpenSSL may hold an unfinished record
             if (w->wait) ERR_clear_error();
             else ERR_pop_to_mark();
             return -1;

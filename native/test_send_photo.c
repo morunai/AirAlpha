@@ -1,7 +1,8 @@
 // aa_send_photo against a scripted receiver. Each connection is one in-memory BIO pair,
 // and the receiver acts only inside the sender's wait callback, as in a single thread
-// with a poll loop. No sockets or trust stores. The only files are the JPEG in argv[1]
-// and the accepted requests, written to the directory in argv[2].
+// with a poll loop. No sockets or trust stores. The only files are the JPEGs in argv[1]
+// and argv[3], the second a large one, and the accepted requests, written to the
+// directory in argv[2].
 // Run by test_send_photo.py, which decodes them.
 // Certificates and contexts come from test_tls_session.c, whose main is unused.
 #define main tls_session_main
@@ -15,7 +16,8 @@
 #define NO500 "HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"
 
 // The client can put only NARROW bytes in the pair before the peer must read.
-enum { NARROW = 200, WIDE = 32768, CLOSE = 1, SILENT = 2 };
+// Or HUGE_PIPE: a whole large upload fits and the client never has to wait.
+enum { NARROW = 200, WIDE = 32768, HUGE_PIPE = 20 << 20, CLOSE = 1, SILENT = 2 };
 enum { DISCOVER, ASK, UPLOAD, REQUESTS };
 
 static const char found[] =
@@ -32,7 +34,8 @@ typedef struct {
     answer to[REQUESTS];
     answer early;            // said at the first wait of /Upload
     int fail_wait, fail_check; // number of the call that gives up
-    int fail_upload_wait;
+    int fail_upload_wait, fail_upload_check;
+    answer last_word;        // said just before fail_upload_check gives up
     int cancel_accepted;     // check cancels as soon as consent is there
     int with;                // what the callback returns
 } script;
@@ -41,16 +44,18 @@ typedef struct {
     const script *s;
     SSL *client, *server;
     aa_send_work *work;
-    uint8_t got[REQUESTS][WIDE];
-    size_t size[REQUESTS];
+    uint8_t *got[REQUESTS];
+    size_t size[REQUESTS], room[REQUESTS];
+    uint64_t upload_from, stopped_at; // bytes the client had written by then
     int request, part; // being received, and how much of its answer was said
-    int waits, checks, upload_waits, given_up, early_said;
+    int waits, checks, upload_waits, upload_checks, given_up, early_said;
 } receiver;
 
 static uint8_t jpeg[4096], before[4096];
 static aa_snapshot photo;
 static aa_send_work work;
 static receiver rx;
+static uint8_t space[REQUESTS][WIDE];
 
 static const script accepting = {.to = {SAY(found), SAY(OK200), SAY(OK200)}};
 static const aa_offer details = {
@@ -72,8 +77,8 @@ static void drain(receiver *r) {
     size_t n;
     uint8_t *to = r->got[r->request];
     while (SSL_read_ex(r->server, to + r->size[r->request],
-                       WIDE - r->size[r->request], &n) == 1) r->size[r->request] += n;
-    CHECK(r->size[r->request] < WIDE && SSL_get_error(r->server, 0) == SSL_ERROR_WANT_READ);
+                       r->room[r->request] - r->size[r->request], &n) == 1) r->size[r->request] += n;
+    CHECK(r->size[r->request] < r->room[r->request] && SSL_get_error(r->server, 0) == SSL_ERROR_WANT_READ);
     ERR_clear_error();
 }
 
@@ -81,8 +86,11 @@ static void say(receiver *r, const char *p, size_t n) {
     CHECK(!n || SSL_write(r->server, p, (int)n) == (int)n);
 }
 
+static uint64_t written(SSL *ssl) { return BIO_number_written(SSL_get_wbio(ssl)); }
+
 static int give_up(receiver *r) {
     ++r->given_up;
+    r->stopped_at = written(r->client);
     return r->s->with;
 }
 
@@ -111,6 +119,7 @@ static int test_wait(void *ctx, int writable) {
         if (r->request < UPLOAD) {
             ++r->request;
             r->part = 0;
+            if (r->request == UPLOAD) r->upload_from = written(r->client);
         }
     } else return give_up(r); // nothing more will come: the deadline passes
     return 0;
@@ -122,14 +131,18 @@ static int test_check(void *ctx) {
     if (++r->checks == r->s->fail_check ||
         (r->s->cancel_accepted && r->work->transfer.negotiation.state == AA_ACCEPTED))
         return give_up(r);
+    if (r->request == UPLOAD && ++r->upload_checks == r->s->fail_upload_check) {
+        say(r, r->s->last_word.p, r->s->last_word.n);
+        return give_up(r);
+    }
     return 0;
 }
 
-static link_ connect_pair(int version) {
+static link_ connect_pair(int version, size_t pipe) {
     setup s = base(version);
     link_ l = prepare(&s);
     BIO *a, *b;
-    CHECK(BIO_new_bio_pair(&a, NARROW, &b, WIDE));
+    CHECK(BIO_new_bio_pair(&a, pipe, &b, WIDE));
     SSL_set_bio(l.client, a, a);
     SSL_set_bio(l.server, b, b);
     for (int i = 0; !SSL_is_init_finished(l.client) || !SSL_is_init_finished(l.server); ++i) {
@@ -148,20 +161,22 @@ static aa_send_request request_for(link_ l) {
                              .ctx = &rx};
 }
 
-static uint64_t written(SSL *ssl) { return BIO_number_written(SSL_get_wbio(ssl)); }
-
 static void prepare_receiver(const script *s, link_ l) {
     memset(&rx, 0, sizeof rx);
     rx.s = s;
     rx.client = l.client;
     rx.server = l.server;
     rx.work = &work;
+    for (int i = 0; i < REQUESTS; ++i) {
+        rx.got[i] = space[i];
+        rx.room[i] = WIDE;
+    }
     memset(&work, 0xa5, sizeof work); // needs no initialisation
 }
 
 // Runs one script and checks what must hold after every outcome.
 static aa_send_result play(int version, const script *s) {
-    link_ l = connect_pair(version);
+    link_ l = connect_pair(version, NARROW);
     prepare_receiver(s, l);
     aa_send_request q = request_for(l);
     uint64_t start = written(l.client);
@@ -180,6 +195,10 @@ static aa_send_result play(int version, const script *s) {
     }
     CHECK((r.stage == AA_SEND_AT_START) == (written(l.client) == start));
     if (r.stage < AA_SEND_AT_UPLOAD) CHECK(!rx.size[UPLOAD]);
+    // The stage says AT_UPLOAD or later exactly if a byte of /Upload was written.
+    if (rx.request == UPLOAD)
+        CHECK((r.stage >= AA_SEND_AT_UPLOAD) == (written(l.client) > rx.upload_from));
+    else CHECK(r.stage < AA_SEND_AT_UPLOAD);
     int whole = contains(rx.got[UPLOAD], rx.size[UPLOAD], jpeg, photo.bytes) &&
                 !memcmp(rx.got[UPLOAD] + rx.size[UPLOAD] - 5, "0\r\n\r\n", 5);
     CHECK(whole == (r.stage == AA_SEND_AT_REPLY));
@@ -331,7 +350,7 @@ static void sweep(int v, int checks) {
 static void refused_before_writing(int v) {
     script s = accepting;
     s.with = AA_SEND_TIMEOUT;
-    link_ l = connect_pair(v);
+    link_ l = connect_pair(v, NARROW);
     prepare_receiver(&s, l);
     uint64_t start = written(l.client);
     aa_send_result r;
@@ -358,7 +377,7 @@ static void refused_before_writing(int v) {
     finish(l);
 
     // An unusable snapshot is found at the ask: no metadata, no photo.
-    l = connect_pair(v);
+    l = connect_pair(v, NARROW);
     prepare_receiver(&s, l);
     aa_snapshot empty = {0};
     q = request_for(l);
@@ -370,7 +389,7 @@ static void refused_before_writing(int v) {
     finish(l);
 
     // So is a bad upload ID, after the consent: still no photo byte.
-    l = connect_pair(v);
+    l = connect_pair(v, NARROW);
     prepare_receiver(&s, l);
     q = request_for(l);
     q.pseudonym = "bad\r\nHeader: x";
@@ -383,8 +402,77 @@ static void refused_before_writing(int v) {
     puts("  bad arguments, wrong peer, empty snapshot, bad upload ID");
 }
 
+// A photo of many dvzip blocks over a transport that always has room, so that the
+// wait callback is never called during /Upload.
+static aa_snapshot large;
+static uint8_t *whole, *partial; // the accepted /Upload, and a later one
+static size_t whole_size, room;
+
+static aa_send_result play_large(int v, const script *s, size_t pipe, uint8_t *got) {
+    link_ l = connect_pair(v, pipe);
+    prepare_receiver(s, l);
+    rx.got[UPLOAD] = got;
+    rx.room[UPLOAD] = room;
+    aa_send_request q = request_for(l);
+    q.snapshot = &large;
+    aa_send_result r = aa_send_photo(&q, &work);
+    CHECK(!ERR_peek_error() && !work.transfer.held.data && rx.request == UPLOAD);
+    if (r.outcome != AA_SEND_ACKNOWLEDGED) {
+        // Nothing after the moment of giving up: not one more record, no close_notify,
+        // and no second attempt.
+        CHECK(rx.given_up == 1 && written(l.client) == rx.stopped_at);
+        static const script quiet;
+        rx.s = &quiet;
+        rx.given_up = 0;
+        static aa_send_work other;
+        aa_send_result again = aa_send_photo(&q, &other);
+        CHECK(again.outcome == AA_SEND_NOT_SENT && again.stage == AA_SEND_AT_START);
+        SSL_shutdown(l.client);
+        CHECK(written(l.client) == rx.stopped_at);
+        drain(&rx);
+        CHECK(!(SSL_get_shutdown(l.server) & SSL_RECEIVED_SHUTDOWN));
+        rx.s = s;
+    }
+    ERR_clear_error();
+    finish(l);
+    return r;
+}
+
+static void large_photo(int v, const char *dir) {
+    aa_send_result r = play_large(v, &accepting, HUGE_PIPE, whole);
+    CHECK(r.outcome == AA_SEND_ACKNOWLEDGED && r.stage == AA_SEND_AT_REPLY && !r.stop);
+    whole_size = rx.size[UPLOAD];
+    CHECK(!rx.upload_waits && whole_size > large.body_bytes);
+    int checks = rx.upload_checks;
+    CHECK((uint64_t)checks > large.bytes / 4096);
+    save(dir, v, ASK, "large-ask");
+    save(dir, v, UPLOAD, "large-upload");
+    printf("  %zu byte photo acknowledged, %d checks, no wait\n", (size_t)large.bytes, checks);
+
+    // The same bytes when the writer has to resume many times.
+    r = play_large(v, &accepting, 65536, partial);
+    CHECK(r.outcome == AA_SEND_ACKNOWLEDGED && rx.upload_waits > 100);
+    CHECK(rx.size[UPLOAD] == whole_size && !memcmp(partial, whole, whole_size));
+    printf("  same bytes with %d waits\n", rx.upload_waits);
+
+    for (int i = 0; i < 3; ++i) {
+        script s = accepting;
+        s.fail_upload_check = checks / 2;
+        s.with = i == 1 ? AA_SEND_TIMEOUT : AA_SEND_CANCELLED;
+        if (i == 2) s.last_word = (answer)SAY(NO413);
+        r = play_large(v, &s, HUGE_PIPE, partial);
+        CHECK(!rx.upload_waits && r.stage == AA_SEND_AT_UPLOAD);
+        if (i == 2) CHECK(r.outcome == AA_SEND_REJECTED && !r.stop && r.http_status == 413);
+        else CHECK(r.outcome == AA_SEND_UNKNOWN && r.stop == (aa_send_stop)s.with && !r.http_status);
+        size_t n = rx.size[UPLOAD];
+        CHECK(n > whole_size / 4 && n < whole_size / 4 * 3 && !memcmp(partial, whole, n));
+        printf("  %s after %zu of %zu bytes, no wait\n", i == 2 ? "rejection found on cancel" :
+               i ? "deadline" : "cancelled", n, whole_size);
+    }
+}
+
 int main(int argc, char **argv) {
-    CHECK(argc == 3);
+    CHECK(argc == 4);
     FILE *f = fopen(argv[1], "rb");
     CHECK(f);
     photo.bytes = fread(jpeg, 1, sizeof jpeg, f);
@@ -393,6 +481,17 @@ int main(int argc, char **argv) {
     photo.data = jpeg;
     strcpy(photo.name, "DSC01234.JPG");
     photo.body_bytes = aa_body_size(photo.name, photo.bytes);
+    enum { LARGE_MAX = 14 << 20 };
+    uint8_t *ram = malloc(LARGE_MAX);
+    room = LARGE_MAX + (1 << 20);
+    whole = malloc(room);
+    partial = malloc(room);
+    CHECK(ram && whole && partial && (f = fopen(argv[3], "rb")));
+    large.bytes = fread(ram, 1, LARGE_MAX, f);
+    CHECK(large.bytes > 12000000 && large.bytes < LARGE_MAX && !ferror(f) && !fclose(f));
+    large.data = ram;
+    strcpy(large.name, photo.name);
+    large.body_bytes = aa_body_size(large.name, large.bytes);
     CHECK(OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL));
     puts(OpenSSL_version(OPENSSL_VERSION));
     ca = make(NULL, "AirAlpha test CA", NULL, NULL, -3600, 3600);
@@ -409,7 +508,11 @@ int main(int argc, char **argv) {
         sweep(v, 0);
         sweep(v, 1);
         refused_before_writing(v);
+        large_photo(v, argv[2]);
     }
+    free(ram);
+    free(whole);
+    free(partial);
     identity *all[] = {&ca, &good};
     for (size_t i = 0; i < 2; ++i) { X509_free(all[i]->cert); EVP_PKEY_free(all[i]->key); }
     return 0;

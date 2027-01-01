@@ -46,6 +46,11 @@
 // being written.
 typedef int (*aa_tls_wait)(void *ctx, int writable);
 
+// Called at the start of every aa_tls_write with data, also when the transport never
+// blocks and the wait callback is thus never called. Must not block. Returns 0 to go
+// on, anything else to give up. Same rules on the SSL as for aa_tls_wait.
+typedef int (*aa_tls_check)(void *ctx);
+
 typedef struct {
     // Private to this library. All zero is refused by aa_tls_write.
     SSL *ssl;
@@ -54,6 +59,8 @@ typedef struct {
     int open;
     aa_tls_wait wait;
     void *wait_ctx;
+    aa_tls_check check;
+    void *check_ctx;
 } aa_tls_writer;
 
 // peer and expected are those of the aa_tls_session call for this ssl. Returns 1,
@@ -74,11 +81,21 @@ int aa_tls_writer_init(aa_tls_writer *w, SSL *ssl, const char *peer,
 // SSL_get_error requires.
 int aa_tls_writer_set_wait(aa_tls_writer *w, aa_tls_wait wait, void *ctx);
 
+// Sets the check callback, or with NULL removes it. Otherwise like
+// aa_tls_writer_set_wait. Only the gaps between aa_tls_write calls are covered: one
+// call with much data is not interrupted by it. The connection is verified after the
+// check, so the check cannot move the write to another one.
+//
+// Giving up writes no byte of that call, is final, and marks the SSL as shut down for
+// sending like a failed wait, because earlier calls may have written part of a request.
+int aa_tls_writer_set_check(aa_tls_writer *w, aa_tls_check check, void *ctx);
+
 // aa_write with an aa_tls_writer as context. Returns 0 only once all n bytes are
 // written, continuing after partial writes. Any other result is final: w refuses
 // all later writes.
 //
-// If the failure came from SSL_write or a wait, part of the data may have been sent. The SSL
+// If the failure came from SSL_write, a wait or a check, part of the request may have been
+// sent. The SSL
 // is then marked as shut down for sending, so aa_tls_session, a new writer and
 // SSL_write refuse it too, and SSL_shutdown sends no close_notify that would make
 // the truncated stream look complete. An early reply can still be read. Then close
