@@ -31,7 +31,7 @@ The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The bui
 
 ## Optional TLS check on macOS
 
-With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the session and writer checks separately from the portable tests.
+With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the session, writer and reply checks separately from the portable tests.
 
 ```sh
 for test in native/test_tls_*.py; do python3 "$test" || exit 1; done
