@@ -26,6 +26,12 @@ clang -std=c11 -Wall -Wextra -Werror native/discovery.c native/test_discovery.c 
 
 The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The build checks the object format and lists unresolved runtime symbols. The tests run on the host using local fixtures.
 
+## Optional TLS check on macOS
+
+Run `python3 native/test_tls_session.py` with Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`. The test uses in-memory TLS connections and temporary certificates. It leaves build output in a local `airalpha-tls.*` directory.
+
+The host adapter requires an expected peer identity and a trusted certificate chain. Compatibility with the certificates presented by a stock iPhone in AirDrop mode is unverified. The AArch64 archive excludes this adapter.
+
 ## References
 
 - [ZV-E10 AirDrop work](https://github.com/nolan2628/ZVE10-Plugin/pull/207) and [standalone client](https://github.com/williamcachamwri/zve10-airdrop)
