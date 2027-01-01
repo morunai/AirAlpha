@@ -80,7 +80,7 @@ check: $(LIBRARY)
 # result is still a static library: nothing is linked or run.
 
 TLS_MODULES = tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client \
-	send_photo
+	send_photo verified_source
 TLS_BUILD = $(BUILD)/tls-aarch64
 TLS_OBJECTS = $(TLS_MODULES:%=$(TLS_BUILD)/%.o) $(MODULES:%=$(TLS_BUILD)/%.o)
 TLS_LIBRARY = $(TLS_BUILD)/libairalpha-tls.a
