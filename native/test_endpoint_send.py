@@ -43,7 +43,8 @@ check_requests = borrow("test_photo_transfer.py", "check_requests",
                         plistlib=plistlib, JPEG=jpeg, SIZE=len(jpeg))
 
 tmp = Path(tempfile.mkdtemp(prefix="airalpha-endpoint-send.", dir=HERE.parent))
-ENV = {**os.environ, "TMPDIR": str(tmp)}
+# Scribbling makes any use of freed memory, e.g. of the first SSL's name, fail.
+ENV = {**os.environ, "TMPDIR": str(tmp), "MallocScribble": "1"}
 
 
 def run(*args, timeout, **more):
@@ -69,7 +70,7 @@ for name, extra in (("plain", []), ("UBSan", ["-fsanitize=undefined",
     assert {"_socketpair", "_SSL_do_handshake"} <= found, found
     assert not found & FORBIDDEN, found & FORBIDDEN
     run(exe, photo, received, timeout=60)
-    for version in ("303", "304"):
+    for version in ("303", "304", "303-two", "304-two"):
         discover, ask, upload = ((received / f"{version}-{part}").read_bytes()
                                  for part in ("discover", "ask", "upload"))
         head, body = discover.split(b"\r\n\r\n", 1)
