@@ -20,7 +20,7 @@ CFLAGS = --target=$(TARGET) -march=armv8-a -std=c11 -ffreestanding -nostdlibinc 
 	-Wall -Wextra -Werror
 
 MODULES = upload playback discovery endpoint link_search mdns_input snapshot negotiation \
-	transfer photo_transfer $(basename $(wildcard upload_http.c upload_reply.c))
+	transfer photo_transfer ble_wake $(basename $(wildcard upload_http.c upload_reply.c))
 OBJECTS = $(MODULES:%=$(BUILD)/%.o)
 LIBRARY = $(BUILD)/libairalpha.a
 
