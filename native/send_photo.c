@@ -5,6 +5,8 @@
 typedef struct {
     const aa_send_request *req;
     aa_send_confirm confirm; // NULL for aa_send_photo
+    aa_send_connect connect; // only for aa_send_photo_two_sessions, then req is &own
+    aa_send_request own;
     aa_send_stop stop; // first reason to give up that a callback gave
     aa_tls_reply *early; // only during /Upload
     aa_reply *reply;
@@ -131,25 +133,66 @@ static void upload(control *c, aa_photo_transfer *t, aa_send_result *out) {
                    t->reply.outcome == AA_REPLY_REJECTED ? AA_SEND_REJECTED : AA_SEND_UNKNOWN;
 }
 
+static void shut(SSL *ssl) {
+    SSL_set_shutdown(ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+}
+
 // After the confirmation, which may have taken long. True if ssl is still the verified
-// connection of `then`, open, and with nothing to read: the receiver owes no answer, and
-// anything it sent could be taken for the answer to /Ask.
-static int unchanged(const aa_send_request *q, const aa_session *then) {
+// connection of `then`, or with fresh set another verified one to the same key, open, and
+// with nothing to read: the receiver owes no answer, and anything it sent could be taken
+// for the answer to /Ask.
+static int usable(const aa_send_request *q, const aa_session *then, int fresh) {
     aa_session now;
     unsigned char byte;
     // First, so that nothing is read from another connection.
-    if (!aa_tls_session(q->ssl, q->peer, q->host, &now) || now.id != then->id ||
+    if (!aa_tls_session(q->ssl, q->peer, q->host, &now) ||
+        (now.id != then->id) != fresh ||
         memcmp(now.peer_key, then->peer_key, sizeof now.peer_key)) return 0;
+    // So that WANT_READ means that there is nothing behind a session ticket either.
+    SSL_set_mode(q->ssl, SSL_MODE_AUTO_RETRY);
     ERR_clear_error();
     int n = SSL_peek(q->ssl, &byte, 1);
     int quiet = n <= 0 && SSL_get_error(q->ssl, n) == SSL_ERROR_WANT_READ;
     ERR_clear_error();
-    return quiet; // aa_tls_offer_start verifies the session once more
+    return quiet; // the session is verified once more before /Ask is written
 }
 
 static int confirmed(control *c, const aa_negotiation *n) {
     const aa_send_receiver_hint hint = {n->receiver_name, n->receiver_model};
     return !give_up(c, c->confirm(c->req->ctx, &hint)) && !stopped(c);
+}
+
+// Lets go of the discovered connection for good and gets the other one, once.
+static int reconnected(control *c) {
+    SSL *fresh = NULL;
+    shut(c->own.ssl);
+    c->own.ssl = NULL; // connect may free it
+    if (give_up(c, c->connect(c->own.ctx, &fresh))) return 0;
+    c->own.ssl = fresh;
+    return !stopped(c);
+}
+
+// aa_tls_offer_start for the other connection, which that function refuses by design.
+// What binds the two is aa_ask: it composes nothing for a key other than the one that
+// answered /Discover. From here on the consent is tied to this connection only.
+static int start_fresh_offer(control *c, aa_tls_offer *o, aa_send_work *w) {
+    const aa_send_request *q = c->req;
+    aa_session now;
+    aa_tls_writer writer;
+    size_t size = 0;
+    if (aa_tls_session(q->ssl, q->peer, q->host, &now) && !SSL_pending(q->ssl) &&
+        aa_tls_writer_init(&writer, q->ssl, q->peer, &now) &&
+        aa_tls_writer_set_wait(&writer, write_wait, c))
+        size = q->source ?
+            aa_photo_transfer_ask_source(&w->transfer, &w->negotiation, &now, q->source,
+                                         q->offer, w->request, sizeof w->request) :
+            aa_photo_transfer_ask(&w->transfer, &w->negotiation, &now, q->snapshot,
+                                  q->offer, w->request, sizeof w->request);
+    aa_abort(&w->negotiation);
+    if (size && !aa_tls_write(&writer, w->request, size) &&
+        aa_tls_offer_open(o, &w->transfer, q->ssl, q->peer, q->host)) return 1;
+    aa_photo_transfer_abort(&w->transfer);
+    return 0; // send_photo marks ssl
 }
 
 static void run(control *c, aa_send_work *w, aa_send_result *out) {
@@ -172,7 +215,8 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
     if (out->tls_status != AA_TLS_DISCOVER_DISCOVERED || stopped(c)) return;
     if (c->confirm) {
         if (!confirmed(c, &w->negotiation)) return;
-        if (!unchanged(q, &session)) {
+        if (c->connect && !reconnected(c)) return;
+        if (!usable(q, &session, !!c->connect)) {
             out->tls_status = AA_TLS_DISCOVER_MISMATCH;
             return;
         }
@@ -180,7 +224,7 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
 
     out->stage = AA_SEND_AT_ASK;
     out->http_status = out->tls_status = 0;
-    int asked = q->source ?
+    int asked = c->connect ? start_fresh_offer(c, &o, w) : q->source ?
         aa_tls_offer_start_source(&o, &w->transfer, &w->negotiation, q->source, q->offer,
                                   w->request, sizeof w->request, q->ssl, q->peer, q->host,
                                   write_wait, c) :
@@ -197,31 +241,42 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
 }
 
 static aa_send_result send_photo(const aa_send_request *req, aa_send_work *work,
-                                 aa_send_confirm confirm) {
+                                 aa_send_confirm confirm, aa_send_connect connect) {
     aa_send_result out = {0};
     if (!req || !work || !req->ssl || !req->peer || !req->host ||
         !req->snapshot == !req->source || !req->offer || !req->wait || !req->check) {
         out.stop = AA_SEND_ARGUMENT;
         return out;
     }
-    control c = {.req = req, .confirm = confirm};
+    control c = {.req = req, .confirm = confirm, .connect = connect};
+    if (connect) {
+        c.own = *req;
+        c.req = &c.own;
+    }
     memset(&work->transfer, 0, sizeof work->transfer);
     aa_negotiation_init(&work->negotiation);
     run(&c, work, &out);
     // An answer that settled the matter counts, even if a callback gave up as well.
     if (out.outcome == AA_SEND_NOT_SENT || out.outcome == AA_SEND_UNKNOWN)
         out.stop = c.stop ? c.stop : AA_SEND_FAILED;
-    if (out.stage != AA_SEND_AT_START && out.outcome != AA_SEND_ACKNOWLEDGED)
-        SSL_set_shutdown(req->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+    // NULL if connect supplied none. The discovered one was marked before that.
+    if (c.req->ssl && out.stage != AA_SEND_AT_START && out.outcome != AA_SEND_ACKNOWLEDGED)
+        shut(c.req->ssl);
     return out;
 }
 
 aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
-    return send_photo(req, work, NULL);
+    return send_photo(req, work, NULL, NULL);
 }
 
 aa_send_result aa_send_photo_confirmed(const aa_send_request *req, aa_send_work *work,
                                        aa_send_confirm confirm) {
     if (!confirm) return (aa_send_result){.stop = AA_SEND_ARGUMENT};
-    return send_photo(req, work, confirm);
+    return send_photo(req, work, confirm, NULL);
+}
+
+aa_send_result aa_send_photo_two_sessions(const aa_send_request *req, aa_send_work *work,
+                                          aa_send_confirm confirm, aa_send_connect connect) {
+    if (!confirm || !connect) return (aa_send_result){.stop = AA_SEND_ARGUMENT};
+    return send_photo(req, work, confirm, connect);
 }

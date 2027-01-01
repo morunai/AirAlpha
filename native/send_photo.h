@@ -19,7 +19,8 @@
 //
 // The receiver is chosen by req->peer before the call. aa_send_photo does not stop
 // between /Discover and /Ask, and the receiver's name is not checked against anything.
-// Use aa_send_photo_confirmed to ask the user at that point.
+// Use aa_send_photo_confirmed to ask the user at that point, or
+// aa_send_photo_two_sessions to also use another connection from there on.
 //
 // NO AUTOMATIC RETRY. Nothing is sent twice here, and no outcome permits the caller
 // to call again without asking the user. After AA_SEND_UNKNOWN the photo may already
@@ -171,4 +172,39 @@ typedef int (*aa_send_confirm)(void *ctx, const aa_send_receiver_hint *hint);
 // This yes is the sender's. The receiver is still asked by /Ask.
 aa_send_result aa_send_photo_confirmed(const aa_send_request *req, aa_send_work *work,
                                        aa_send_confirm confirm);
+
+// Supplies the connection for /Ask and /Upload. Called with req->ctx, at most once, after
+// confirm returned AA_SEND_GO and check agreed. Returns an aa_send_stop like wait and
+// check, and must itself end at the same absolute deadline or on cancel: the handshake
+// gets no time of its own. With AA_SEND_GO, *ssl, NULL before, must be another connection
+//   to the same receiver, verified for the same req->peer exactly as req->ssl was, with a
+//   full handshake: a resumed session is refused
+//   on which nothing has been written yet, with a non-blocking transport
+// req->ssl is no longer used by then and is marked as shut down. So this callback, and
+// only this one, may close and free it, e.g. for a receiver that takes one connection at
+// a time. From its return on, wait is called for the new transport only: change what ctx
+// refers to here, e.g. the fd of an aa_send_wait. Use nothing else in the request or work.
+// With any other return *ssl is ignored.
+typedef int (*aa_send_connect)(void *ctx, SSL **ssl);
+
+// Opt-in, for receivers that expect or force a new connection after /Discover. As
+// aa_send_photo_confirmed, but only /Discover goes over req->ssl. /Ask, /Upload and the
+// reply all go over the one connection from connect. confirm or connect NULL is
+// AA_SEND_ARGUMENT. *req is copied at the start, later changes to it have no effect.
+//
+// Before anything of /Ask is composed or written, the new connection must pass
+// aa_tls_session for req->peer, be a different session, have the same peer_key as the one
+// that answered /Discover, and be open with nothing to read. A receiver that changed its
+// key is refused, also if its new certificate is valid. Then the new connection gets not
+// a byte, so it learns nothing of the sender or photo, and the result is that of a
+// changed connection in aa_send_photo_confirmed. The same if connect gives up or the
+// deadline passes meanwhile, with stop having the reason.
+//
+// It does not matter whether the receiver closed req->ssl after its complete /Discover
+// reply. There is no fallback to req->ssl and no third connection.
+//
+// The caller frees both connections. Once connect was called, what is said above about
+// marking ssl applies to the new one, and req->ssl stays marked on every outcome.
+aa_send_result aa_send_photo_two_sessions(const aa_send_request *req, aa_send_work *work,
+                                          aa_send_confirm confirm, aa_send_connect connect);
 #endif

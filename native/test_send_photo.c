@@ -41,6 +41,10 @@ typedef struct { const char *p; size_t n; int then; } answer;
 // What happens while the user is asked. Zero: aa_send_photo, which does not ask.
 enum { YES = 1, NO, YES_TOO_LATE, YES_BUT_CLOSED, YES_BUT_EARLY_REPLY, YES_BUT_SWAPPED };
 
+// What connect supplies for aa_send_photo_two_sessions. Zero: that is not used.
+enum { FRESH = 1, FRESH_AFTER_FREE, GAVE_UP, GAVE_UP_WITH_ONE, TOO_LATE, NOTHING, SAME,
+       CHANGED_KEY, CHANGED_NAME, CHANGED_CA, RESUMED, NOT_CONNECTED, CLOSED, SPOKE_FIRST };
+
 // What the receiver does, and when the sender's callbacks give up. Zero: never.
 typedef struct {
     answer to[REQUESTS];
@@ -50,6 +54,7 @@ typedef struct {
     answer last_word;        // said just before fail_upload_check gives up
     int cancel_accepted;     // check cancels as soon as consent is there
     int confirm;             // what test_confirm does
+    int connect;             // what test_connect does
     int with;                // what the callback returns
 } script;
 
@@ -67,6 +72,9 @@ typedef struct {
     uint64_t confirmed_at; // bytes the client had written by then
     aa_send_request *q;    // for YES_BUT_SWAPPED
     SSL *other;
+    int connects;
+    link_ first, second;     // for test_connect, which moves client and server to second
+    uint64_t second_from;    // bytes its client had written by then
 } receiver;
 
 static uint8_t jpeg[4096], before[4096];
@@ -174,9 +182,8 @@ static int test_confirm(void *ctx, const aa_send_receiver_hint *hint) {
     return AA_SEND_GO;
 }
 
-static link_ connect_pair(int version, size_t pipe) {
-    setup s = base(version);
-    link_ l = prepare(&s);
+static link_ connect_setup(const setup *s, size_t pipe) {
+    link_ l = prepare(s);
     BIO *a, *b;
     CHECK(BIO_new_bio_pair(&a, pipe, &b, WIDE));
     SSL_set_bio(l.client, a, a);
@@ -189,6 +196,11 @@ static link_ connect_pair(int version, size_t pipe) {
         CHECK(c == 1 || SSL_get_error(l.server, c) == SSL_ERROR_WANT_READ);
     }
     return l;
+}
+
+static link_ connect_pair(int version, size_t pipe) {
+    setup s = base(version);
+    return connect_setup(&s, pipe);
 }
 
 static aa_send_request request_for(link_ l) {
@@ -278,10 +290,134 @@ static aa_send_result play(int version, const script *s) {
     return r;
 }
 
+static identity new_key, same_key_other_name, other_anchor;
+
+// The handshake is done here at once. All of these succeed, so that any refusal is that
+// of aa_send_photo_two_sessions.
+static link_ second_link(receiver *r) {
+    int version = SSL_version(r->client);
+    setup s = base(version);
+    SSL_SESSION *old = NULL;
+    switch (r->s->connect) {
+    case CHANGED_KEY: s.server = &new_key; break;
+    case CHANGED_NAME: s.server = &same_key_other_name; break;
+    case CHANGED_CA: s.server = &other_anchor; s.callback = allow; break;
+    case RESUMED:
+        CHECK(old = SSL_get1_session(r->client));
+        CHECK(SSL_SESSION_is_resumable(old));
+        s.resume = old;
+        s.server_ctx = SSL_get_SSL_CTX(r->server);
+        break;
+    case NOT_CONNECTED: return prepare(&s);
+    }
+    link_ l = connect_setup(&s, r->room[UPLOAD] > WIDE ? 65536 : NARROW);
+    CHECK(SSL_session_reused(l.client) == !!old);
+    SSL_SESSION_free(old);
+    return l;
+}
+
+static int test_connect(void *ctx, SSL **ssl) {
+    receiver *r = ctx;
+    // Only after the yes, and the first connection is already out of use.
+    CHECK(!r->given_up && r->confirms == 1 && !r->connects++ && !*ssl);
+    CHECK(written(r->client) == r->confirmed_at);
+    CHECK(SSL_get_shutdown(r->client) == (SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN));
+    int how = r->s->connect;
+    if (how == GAVE_UP) return give_up(r);
+    if (how == NOTHING) return AA_SEND_GO;
+    if (how == SAME) {
+        *ssl = r->client;
+        return AA_SEND_GO;
+    }
+    r->second = second_link(r);
+    if (how == FRESH_AFTER_FREE) {
+        SSL_free(r->first.client);
+        r->first.client = NULL;
+    }
+    r->client = r->second.client;
+    r->server = r->second.server;
+    r->second_from = written(r->client);
+    *ssl = r->client;
+    if (how == GAVE_UP_WITH_ONE) return give_up(r);
+    if (how == TOO_LATE) r->cancel = 1;
+    if (how == CLOSED) SSL_shutdown(r->server);
+    if (how == SPOKE_FIRST) say(r, OK200, sizeof OK200 - 1);
+    // Ignored: the request was copied.
+    r->q->ssl = NULL;
+    r->q->peer = "other.test";
+    return AA_SEND_GO;
+}
+
+// As play, for aa_send_photo_two_sessions.
+static aa_send_result play_two(int version, const script *s) {
+    link_ l = connect_pair(version, NARROW);
+    prepare_receiver(s, l);
+    aa_send_request q = request_for(l);
+    rx.q = &q;
+    rx.first = l;
+    uint64_t start = written(l.client);
+    aa_send_result r = aa_send_photo_two_sessions(&q, &work, test_confirm, test_connect);
+    CHECK(!ERR_peek_error() && !work.transfer.held.data && !memcmp(jpeg, before, sizeof jpeg));
+    CHECK(rx.connects <= rx.confirms && rx.confirms <= 1);
+    CHECK((r.outcome == AA_SEND_ACKNOWLEDGED) == (r.stage == AA_SEND_AT_REPLY && !r.stop &&
+                                                 r.http_status == 200));
+    if (rx.given_up && r.stop)
+        CHECK(r.stop == (s->with < 0 ? AA_SEND_WAIT_FAILED : (aa_send_stop)s->with));
+
+    // The first connection had /Discover at most. Nothing came after the yes, whatever
+    // happened, and no close_notify does.
+    uint8_t byte;
+    if (rx.first.client) {
+        CHECK((r.stage == AA_SEND_AT_START) == (written(l.client) == start));
+        if (rx.confirms) CHECK(written(l.client) == rx.confirmed_at);
+        uint64_t wire = written(l.client);
+        if (r.stage) SSL_shutdown(l.client);
+        CHECK(written(l.client) == wire);
+    }
+    // Else drain below reads the rest of a /Discover, or the BIO pair went with the client.
+    if (rx.confirms && rx.first.client) {
+        int n = SSL_read(l.server, &byte, 1);
+        CHECK(n <= 0 && SSL_get_error(l.server, n) == SSL_ERROR_WANT_READ);
+    }
+    ERR_clear_error();
+    if (rx.confirms || rx.second.client) CHECK(rx.size[DISCOVER]);
+
+    if (!rx.second.client) {
+        drain(&rx);
+        CHECK(r.stage <= AA_SEND_AT_DISCOVER && !rx.size[ASK] && !rx.size[UPLOAD]);
+    } else if (r.stage <= AA_SEND_AT_DISCOVER) {
+        // Refused: the second connection got nothing at all, encrypted or not, and
+        // nothing about the photo was even composed.
+        CHECK(written(rx.client) == rx.second_from && !rx.size[ASK] && !rx.size[UPLOAD]);
+        CHECK(!contains(work.request, sizeof work.request, photo.name, strlen(photo.name)));
+        if (s->connect != NOT_CONNECTED) {
+            int n = SSL_read(rx.server, &byte, 1);
+            CHECK(n <= 0 && SSL_get_error(rx.server, n) == SSL_ERROR_WANT_READ);
+        }
+        if (s->connect != GAVE_UP_WITH_ONE) CHECK(SSL_get_shutdown(rx.client));
+    } else {
+        // /Ask and /Upload both arrived here, each once, decrypted by this server.
+        if (!(SSL_get_shutdown(rx.server) & SSL_SENT_SHUTDOWN)) drain(&rx);
+        if (rx.size[ASK]) CHECK(starts(rx.got[ASK], rx.size[ASK], "POST /Ask "));
+        if (rx.size[UPLOAD]) CHECK(starts(rx.got[UPLOAD], rx.size[UPLOAD], "POST /Upload "));
+        if (r.stage < AA_SEND_AT_UPLOAD) CHECK(!rx.size[UPLOAD]);
+        uint64_t wire = written(rx.client);
+        if (r.outcome == AA_SEND_ACKNOWLEDGED) CHECK(!SSL_get_shutdown(rx.client));
+        else {
+            SSL_shutdown(rx.client);
+            CHECK(written(rx.client) == wire);
+        }
+    }
+    ERR_clear_error();
+    finish(rx.first);
+    finish(rx.second);
+    return r;
+}
+
 static void expect(int version, const char *what, script s, aa_send_outcome outcome,
                    aa_send_stage stage, aa_send_stop stop, int http) {
     if (!s.with) s.with = AA_SEND_TIMEOUT;
-    aa_send_result r = play(version, &s);
+    aa_send_result r = s.connect ? play_two(version, &s) : play(version, &s);
     if (r.outcome != outcome || r.stage != stage || r.stop != stop || r.http_status != http) {
         fprintf(stderr, "%s: outcome %d stage %d stop %d http %d tls %d\n", what, r.outcome,
                 r.stage, r.stop, r.http_status, r.tls_status);
@@ -433,15 +569,120 @@ static void confirmation(int v) {
     puts("  connection swapped while asking, no confirm callback");
 }
 
+// aa_send_photo_two_sessions.
+static void two_sessions(int v) {
+    static uint8_t plain[REQUESTS][WIDE];
+    size_t size[REQUESTS];
+    script s = accepting;
+    play(v, &s); // over one connection, without asking
+    memcpy(size, rx.size, sizeof size);
+    memcpy(plain, space, sizeof plain);
+
+    s.confirm = YES;
+    for (int i = 0; i < 3; ++i) {
+        static const char *const what[] = {"second session for ask and upload",
+            "first closed after discovery", "first closed, then freed by connect"};
+        s.to[DISCOVER].then = i ? CLOSE : 0;
+        s.connect = i == 2 ? FRESH_AFTER_FREE : FRESH;
+        expect(v, what[i], s, AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 200);
+        CHECK(rx.connects == 1 && rx.upload_waits > 1);
+        for (int k = 0; k < REQUESTS; ++k)
+            CHECK(rx.size[k] == size[k] && !memcmp(space[k], plain[k], size[k]));
+    }
+
+    // Before the yes nobody is asked for a connection.
+    static const struct { const char *what; int confirm, with; aa_send_stop stop; } no[] = {
+        {"two sessions: user said no", NO, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"two sessions: deadline while asking", NO, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT},
+        {"two sessions: asking failed", NO, -1, AA_SEND_WAIT_FAILED},
+        {"two sessions: yes after the deadline", YES_TOO_LATE, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT}};
+    for (size_t i = 0; i < sizeof no / sizeof *no; ++i) {
+        s = accepting;
+        s.connect = FRESH;
+        s.confirm = no[i].confirm;
+        s.with = no[i].with;
+        expect(v, no[i].what, s, AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, no[i].stop, 200);
+        CHECK(rx.confirms == 1 && !rx.connects);
+    }
+    s = with_answer(DISCOVER, (answer)SAY(NO406));
+    s.confirm = YES;
+    s.connect = FRESH;
+    expect(v, "two sessions: discover refused, not asked", s,
+           AA_SEND_REFUSED, AA_SEND_AT_DISCOVER, AA_SEND_GO, 406);
+    CHECK(!rx.confirms && !rx.connects);
+
+    static const struct { const char *what; int connect, with; aa_send_stop stop; } bad[] = {
+        {"cancelled while connecting", GAVE_UP, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"deadline while connecting", GAVE_UP, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT},
+        {"connecting failed", GAVE_UP, -1, AA_SEND_WAIT_FAILED},
+        {"gave up, but left a connection", GAVE_UP_WITH_ONE, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"connected after the deadline", TOO_LATE, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT},
+        {"connected, but cancelled", TOO_LATE, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"no connection supplied", NOTHING, 0, AA_SEND_FAILED},
+        {"first connection supplied again", SAME, 0, AA_SEND_FAILED},
+        {"changed key, same name and CA", CHANGED_KEY, 0, AA_SEND_FAILED},
+        {"same key, other name", CHANGED_NAME, 0, AA_SEND_FAILED},
+        {"unknown CA, let through by a callback", CHANGED_CA, 0, AA_SEND_FAILED},
+        {"resumed session", RESUMED, 0, AA_SEND_FAILED},
+        {"handshake not done", NOT_CONNECTED, 0, AA_SEND_FAILED},
+        {"second closed before the ask", CLOSED, 0, AA_SEND_FAILED},
+        {"answered /Ask before it was sent on second", SPOKE_FIRST, 0, AA_SEND_FAILED}};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+        s = accepting;
+        s.confirm = YES;
+        s.connect = bad[i].connect;
+        s.with = bad[i].with;
+        expect(v, bad[i].what, s, AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, bad[i].stop, 200);
+        CHECK(rx.connects == 1);
+    }
+
+    s = with_answer(ASK, (answer)SAY(NO406));
+    s.confirm = YES;
+    s.connect = FRESH;
+    expect(v, "ask refused on second", s, AA_SEND_REFUSED, AA_SEND_AT_ASK, AA_SEND_GO, 406);
+    CHECK(rx.connects == 1);
+    s.to[ASK] = (answer){"", 0, SILENT};
+    expect(v, "ask never answered on second", s,
+           AA_SEND_NOT_SENT, AA_SEND_AT_ASK, AA_SEND_TIMEOUT, 0);
+    s.to[ASK] = (answer){OK200, 20, CLOSE};
+    expect(v, "second closed instead of an ask answer", s,
+           AA_SEND_NOT_SENT, AA_SEND_AT_ASK, AA_SEND_FAILED, 200);
+    s.to[ASK] = (answer)SAY(OK200);
+    s.cancel_accepted = 1;
+    s.with = AA_SEND_CANCELLED;
+    expect(v, "cancelled between consent and upload on second", s,
+           AA_SEND_NOT_SENT, AA_SEND_AT_ASK, AA_SEND_CANCELLED, 200);
+    s.cancel_accepted = s.with = 0;
+    s.to[ASK].then = CLOSE; // no third connection for the upload
+    expect(v, "second closed after the consent", s,
+           AA_SEND_UNKNOWN, AA_SEND_AT_UPLOAD, AA_SEND_FAILED, 0);
+    CHECK(rx.connects == 1);
+
+    link_ l = connect_pair(v, NARROW);
+    prepare_receiver(&s, l);
+    uint64_t start = written(l.client);
+    for (int i = 0; i < 3; ++i) {
+        aa_send_request q = request_for(l);
+        aa_send_result r = aa_send_photo_two_sessions(i == 2 ? NULL : &q, &work,
+            i == 0 ? NULL : test_confirm, i == 1 ? NULL : test_connect);
+        CHECK(r.outcome == AA_SEND_NOT_SENT && r.stop == AA_SEND_ARGUMENT && !r.stage);
+    }
+    CHECK(!rx.checks && !rx.confirms && !rx.connects && written(l.client) == start);
+    finish(l);
+    puts("  two sessions: no confirm or connect callback");
+}
+
 // Gives up at every single callback call in turn, until none is left to fail.
-static void sweep(int v, int checks) {
+static void sweep(int v, int checks, int connect) {
     int seen[AA_SEND_AT_REPLY + 1] = {0}, i;
     for (i = 1;; ++i) {
         CHECK(i < 1000);
         script s = accepting;
         s.with = i % 2 ? AA_SEND_TIMEOUT : AA_SEND_CANCELLED;
         *(checks ? &s.fail_check : &s.fail_wait) = i;
-        aa_send_result r = play(v, &s);
+        s.confirm = connect ? YES : 0;
+        s.connect = connect;
+        aa_send_result r = connect ? play_two(v, &s) : play(v, &s);
         if (r.outcome == AA_SEND_ACKNOWLEDGED) {
             CHECK(!rx.given_up);
             break;
@@ -452,7 +693,8 @@ static void sweep(int v, int checks) {
     }
     CHECK(checks == !!seen[AA_SEND_AT_START]);
     for (int k = AA_SEND_AT_DISCOVER; k <= AA_SEND_AT_REPLY; ++k) CHECK(seen[k]);
-    printf("  gave up at each of %d %s\n", i - 1, checks ? "checks" : "waits");
+    printf("  gave up at each of %d %s%s\n", i - 1, checks ? "checks" : "waits",
+           connect ? ", two sessions" : "");
 }
 
 // Nothing is written, and a connection that may be the wrong one is left alone.
@@ -647,8 +889,11 @@ static int open_source(void) {
 }
 
 // Sends the source once. Whatever arrives must be a beginning of the snapshot's request.
+static int source_connect; // for aa_send_photo_two_sessions, else 0
 static aa_send_result send_source(int v, size_t pipe) {
     script s = accepting;
+    s.confirm = source_connect ? YES : 0;
+    s.connect = source_connect;
     s.with = AA_SEND_CANCELLED;
     link_ l = connect_pair(v, pipe);
     prepare_receiver(&s, l);
@@ -657,7 +902,10 @@ static aa_send_result send_source(int v, size_t pipe) {
     aa_send_request q = request_for(l);
     q.snapshot = NULL;
     q.source = &source;
-    aa_send_result r = aa_send_photo(&q, &work);
+    rx.q = &q;
+    rx.first = l;
+    aa_send_result r = source_connect ?
+        aa_send_photo_two_sessions(&q, &work, test_confirm, test_connect) : aa_send_photo(&q, &work);
     drain(&rx);
     CHECK(!ERR_peek_error());
     CHECK(!work.transfer.held.data && !work.transfer.source.read && !work.transfer.source.ctx);
@@ -665,14 +913,15 @@ static aa_send_result send_source(int v, size_t pipe) {
     CHECK(n <= whole_size && !memcmp(partial, whole, n));
     CHECK((n == whole_size) == (r.outcome == AA_SEND_ACKNOWLEDGED));
     if (r.stage < AA_SEND_AT_UPLOAD && rx.request == UPLOAD)
-        CHECK(!n && written(l.client) == rx.upload_from);
+        CHECK(!n && written(rx.client) == rx.upload_from);
     if (r.outcome != AA_SEND_ACKNOWLEDGED) {
-        uint64_t wire = written(l.client); // no close_notify either
-        SSL_shutdown(l.client);
-        CHECK(written(l.client) == wire);
+        uint64_t wire = written(rx.client); // no close_notify either
+        SSL_shutdown(rx.client);
+        CHECK(written(rx.client) == wire);
     }
     ERR_clear_error();
     finish(l);
+    finish(rx.second);
     aa_verified_close(&verified);
     CHECK(card.closes == 1);
     return r;
@@ -698,6 +947,19 @@ static void verified_photo(int v, const uint8_t *ask, size_t ask_size) {
     puts("  verified source: same /Ask and /Upload as the snapshot, once");
 
     int blocks = open_source();
+    source_connect = CHANGED_KEY;
+    aa_send_result two = send_source(v, WIDE);
+    CHECK(two.outcome == AA_SEND_NOT_SENT && two.stage == AA_SEND_AT_DISCOVER);
+    CHECK(two.tls_status == AA_TLS_DISCOVER_MISMATCH && !rx.size[ASK] && card.reads == blocks);
+    open_source();
+    source_connect = FRESH;
+    two = send_source(v, WIDE);
+    CHECK(two.outcome == AA_SEND_ACKNOWLEDGED && card.reads == 2 * blocks);
+    CHECK(rx.size[ASK] == ask_size && !memcmp(rx.got[ASK], ask, ask_size));
+    source_connect = 0;
+    puts("  verified source over two sessions: the same, not read for a changed key");
+
+    blocks = open_source();
     card.data[0] ^= 1;
     not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
     CHECK(verified.status == AA_PB_MODIFIED && card.reads == blocks + 1);
@@ -756,6 +1018,14 @@ static void verified_photo(int v, const uint8_t *ask, size_t ask_size) {
     puts("  verified source: read errors, cancel, wrong name or size, bad descriptors");
 }
 
+// Certifies the key of good instead of id's own.
+static void adopt_key(identity *id, const identity *issuer) {
+    EVP_PKEY_free(id->key);
+    CHECK(EVP_PKEY_up_ref(good.key));
+    id->key = good.key;
+    CHECK(X509_set_pubkey(id->cert, id->key) && X509_sign(id->cert, issuer->key, EVP_sha256()));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     FILE *f = fopen(argv[1], "rb");
@@ -785,6 +1055,13 @@ int main(int argc, char **argv) {
     puts(OpenSSL_version(OPENSSL_VERSION));
     ca = make(NULL, "AirAlpha test CA", NULL, NULL, -3600, 3600);
     good = make(&ca, "one", "DNS:" PEER, "serverAuth", -3600, 3600);
+    new_key = make(&ca, "one", "DNS:" PEER, "serverAuth", -3600, 3600);
+    // The key of good certified for another name, and by another CA for the same name.
+    same_key_other_name = make(&ca, "one", "DNS:other.test", "serverAuth", -3600, 3600);
+    other_ca = make(NULL, "Other CA", NULL, NULL, -3600, 3600);
+    other_anchor = make(&other_ca, "one", "DNS:" PEER, "serverAuth", -3600, 3600);
+    adopt_key(&same_key_other_name, &ca);
+    adopt_key(&other_anchor, &other_ca);
     for (int v = TLS1_2_VERSION; v <= TLS1_3_VERSION; ++v) {
         printf("TLS 1.%d\n", v - TLS1_2_VERSION + 2);
         expect(v, "accepted and acknowledged", accepting,
@@ -795,8 +1072,8 @@ int main(int argc, char **argv) {
         save(argv[2], v, UPLOAD, "upload");
         answers(v);
         confirmation(v);
-        sweep(v, 0);
-        sweep(v, 1);
+        two_sessions(v);
+        for (int i = 0; i < 4; ++i) sweep(v, i % 2, i / 2 ? FRESH : 0);
         refused_before_writing(v);
         large_photo(v, argv[2]);
         static uint8_t asked[WIDE];
@@ -809,7 +1086,7 @@ int main(int argc, char **argv) {
     free(digests);
     free(whole);
     free(partial);
-    identity *all[] = {&ca, &good};
-    for (size_t i = 0; i < 2; ++i) { X509_free(all[i]->cert); EVP_PKEY_free(all[i]->key); }
+    identity *all[] = {&ca, &good, &new_key, &same_key_other_name, &other_ca, &other_anchor};
+    for (size_t i = 0; i < sizeof all / sizeof *all; ++i) { X509_free(all[i]->cert); EVP_PKEY_free(all[i]->key); }
     return 0;
 }
