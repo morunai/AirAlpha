@@ -1,3 +1,4 @@
+#define _GNU_SOURCE // O_NOATIME
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE // macOS hides O_NOFOLLOW otherwise
 #define _FILE_OFFSET_BITS 64
@@ -45,6 +46,17 @@ static int open_at(int dir, const char *name, int flags) {
     return fd;
 }
 
+// The photo itself. Without O_NOATIME reading it may make the kernel write a new access date
+// to the card. Linux refuses the flag for files of others.
+static int open_photo(int dir, const char *name) {
+    const int flags = O_NONBLOCK | O_NOCTTY;
+#ifdef O_NOATIME
+    int fd = open_at(dir, name, flags | O_NOATIME);
+    if (fd >= 0 || errno != EPERM) return fd;
+#endif
+    return open_at(dir, name, flags);
+}
+
 // Opens a path from copy_path, which is cut into names here. -1 on failure.
 static int open_below(int root, char *path) {
     int dir = root;
@@ -64,7 +76,7 @@ static int open_below(int root, char *path) {
     // Opening a device can have effects, and opening a FIFO can block. O_NONBLOCK is for
     // one that appears after the check. It does not change reads of regular files.
     if (!fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode))
-        fd = open_at(dir, name, O_NONBLOCK | O_NOCTTY);
+        fd = open_photo(dir, name);
     drop(dir, root);
     return fd;
 }

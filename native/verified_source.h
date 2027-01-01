@@ -37,6 +37,9 @@
 // chance: a read, rewind or close that has started is NOT interrupted, and if the card
 // stalls in one, the call stalls with it and no deadline here applies.
 //
+// So run it before the Wi-Fi link comes up, or on another thread than lwIP's and finish
+// first: a second without lwIP and AWDL timers can lose the receiver.
+//
 // Use one thread for everything, including the close. Never call aa_verified_close or
 // close the file from another thread, not even to unblock a stalled read. Set a flag
 // that check reads instead. No callback may call into s.

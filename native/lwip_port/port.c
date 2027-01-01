@@ -3,6 +3,7 @@
 #include "lwip/init.h"
 #include "lwip/ip.h"
 #include "lwip/sys.h"
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -54,6 +55,8 @@ void aa_lwip_check_owner(void) {
 
 int aa_lwip_init(void) {
     unsigned char probe[16];
+    // First of all: the host's openssl.cnf could load foreign modules into this process.
+    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) return -1;
     if (RAND_bytes(probe, sizeof probe) != 1) return -1;
     if (atomic_flag_test_and_set(&claimed)) return -1;
     owner = pthread_self();

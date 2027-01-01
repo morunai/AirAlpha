@@ -1,4 +1,5 @@
 #include "verified_source.h"
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <string.h>
@@ -29,7 +30,9 @@ static int fail(aa_verified_source *s, int status) {
 static int digest(const uint8_t *data, size_t n, uint8_t out[DIGEST]) {
     unsigned size = 0;
     ERR_set_mark();
-    int ok = EVP_Digest(data, n, out, &size, EVP_sha256(), NULL) == 1 && size == DIGEST;
+    // This may be the first use of OpenSSL, which must not read the host's openssl.cnf.
+    int ok = OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) == 1 &&
+             EVP_Digest(data, n, out, &size, EVP_sha256(), NULL) == 1 && size == DIGEST;
     ERR_pop_to_mark();
     return ok;
 }
