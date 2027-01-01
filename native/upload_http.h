@@ -32,4 +32,10 @@ typedef struct {
 // Errors end in AA_FAILED, except that AA_REFUSED stays AA_REFUSED.
 int aa_upload_http(aa_negotiation *, const aa_session *, const aa_snapshot *,
                    const aa_upload_ids *, void *sink_ctx, aa_write sink);
+
+// The same request with the same rules, its JPEG taken from a source that is primed
+// before the first byte. Also returns AA_PB_SOURCE: priming failed, nothing was written.
+// A source that fails later gives AA_PB_TRANSFER, and the last chunk is never sent.
+int aa_upload_http_source(aa_negotiation *, const aa_session *, const aa_photo_source *,
+                          const aa_upload_ids *, void *sink_ctx, aa_write sink);
 #endif

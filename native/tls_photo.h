@@ -14,7 +14,8 @@
 // Same return codes and rules as aa_photo_transfer_send. In particular:
 // AA_PB_CONSENT: nothing was written. w is for another connection than the ask, is
 //   NULL or was never opened, or the photo was not accepted.
-// AA_PB_TRANSFER: the connection or writer failed, possibly before the first byte.
+// AA_PB_SOURCE: nothing was written, the source of the ask could not be primed.
+// AA_PB_TRANSFER: the connection, source or writer failed, possibly before the first byte.
 // Any call with an open ask uses up t, also a refused one. Calling again, even with
 // the right writer, returns AA_PB_ARGUMENT and writes nothing. Send a new /Ask.
 //

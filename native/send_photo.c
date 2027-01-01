@@ -85,13 +85,25 @@ static void read_reply(control *c, aa_tls_reply *r, aa_reply *reply) {
     aa_tls_reply_timeout(r, reply); // delivery unknown, also on cancel
 }
 
+// For a source only. May read the card, so a cancel during that must still be noticed
+// before /Upload: the caller checks again after success.
+static int unprimed(control *c, const aa_photo_transfer *t) {
+    const aa_photo_source *s = &t->source;
+    if (!s->prime) return 0;
+    if (stopped(c)) return 1;
+    if (!s->prime(s->ctx, s->photo.name, s->photo.bytes)) return 0;
+    stopped(c); // the source may have given up for the same reason
+    return 1;
+}
+
 static void upload(control *c, aa_photo_transfer *t, aa_send_result *out) {
     const aa_send_request *q = c->req;
     aa_session session;
     aa_tls_writer writer;
     aa_tls_reply r;
     // The last moment at which giving up certainly sends nothing.
-    if (stopped(c) || !aa_tls_session(q->ssl, q->peer, q->host, &session) ||
+    if (unprimed(c, t) || stopped(c) ||
+        !aa_tls_session(q->ssl, q->peer, q->host, &session) ||
         !aa_tls_writer_init(&writer, q->ssl, q->peer, &session) ||
         !aa_tls_writer_set_wait(&writer, write_wait, c) ||
         !aa_tls_writer_set_check(&writer, upload_check, c) ||
@@ -138,9 +150,14 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
 
     out->stage = AA_SEND_AT_ASK;
     out->http_status = out->tls_status = 0;
-    if (!aa_tls_offer_start(&o, &w->transfer, &w->negotiation, q->snapshot, q->offer,
-                            w->request, sizeof w->request, q->ssl, q->peer, q->host,
-                            write_wait, c)) return;
+    int asked = q->source ?
+        aa_tls_offer_start_source(&o, &w->transfer, &w->negotiation, q->source, q->offer,
+                                  w->request, sizeof w->request, q->ssl, q->peer, q->host,
+                                  write_wait, c) :
+        aa_tls_offer_start(&o, &w->transfer, &w->negotiation, q->snapshot, q->offer,
+                           w->request, sizeof w->request, q->ssl, q->peer, q->host,
+                           write_wait, c);
+    if (!asked) return;
     out->tls_status = read_offer(c, &o);
     out->http_status = w->transfer.negotiation.http_status;
     out->tls_error = o.tls_error;
@@ -151,8 +168,8 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
 
 aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
     aa_send_result out = {0};
-    if (!req || !work || !req->ssl || !req->peer || !req->host || !req->snapshot ||
-        !req->offer || !req->wait || !req->check) {
+    if (!req || !work || !req->ssl || !req->peer || !req->host ||
+        !req->snapshot == !req->source || !req->offer || !req->wait || !req->check) {
         out.stop = AA_SEND_ARGUMENT;
         return out;
     }

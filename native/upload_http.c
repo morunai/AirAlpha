@@ -88,14 +88,17 @@ static int frame(void *ctx, const uint8_t *p, size_t n) {
     return f->left ? 0 : f->sink(f->ctx, (const uint8_t *)"\r\n", 2);
 }
 
-int aa_upload_http(aa_negotiation *n, const aa_session *session, const aa_snapshot *snapshot,
-                   const aa_upload_ids *ids, void *sink_ctx, aa_write sink) {
+// source is NULL for a photo in RAM. Otherwise snapshot is its name and sizes.
+static int post(aa_negotiation *n, const aa_session *session, const aa_snapshot *snapshot,
+                const aa_photo_source *source, const aa_upload_ids *ids,
+                void *sink_ctx, aa_write sink) {
     // First, so that every path uses it up. This also validates session->host.
     const char *consent = aa_take_consent(n, session);
     if (!consent) return AA_PB_CONSENT;
 
     int rc = AA_PB_ARGUMENT;
-    if (!snapshot || !snapshot->data || !sink || !valid_ids(ids)) goto failed;
+    if (!snapshot || !sink || !valid_ids(ids)) goto failed;
+    if (source ? snapshot->data || !source->prime || !source->read : !snapshot->data) goto failed;
     rc = AA_PB_CONSENT;
     if (!same_name(consent, snapshot)) goto failed;
     // The user accepted this JPEG length. Lengths only, the content is not compared.
@@ -128,15 +131,31 @@ int aa_upload_http(aa_negotiation *n, const aa_session *session, const aa_snapsh
     add(&h, "\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n");
     if (h.bad) goto failed;
 
+    // The last moment at which a failing source certainly sends nothing.
+    rc = AA_PB_SOURCE;
+    if (source && source->prime(source->ctx, snapshot->name, snapshot->bytes)) goto failed;
+
     rc = AA_PB_TRANSFER;
     framer f = {sink_ctx, sink, 0, 0};
     // The last chunk is what marks the body complete, so send it only if it is.
     if (sink(sink_ctx, h.out, h.size) ||
-        aa_snapshot_upload(snapshot, &f, frame) || f.left || f.total != total ||
+        (source ? aa_source_upload(source, &f, frame) : aa_snapshot_upload(snapshot, &f, frame)) ||
+        f.left || f.total != total ||
         sink(sink_ctx, (const uint8_t *)"0\r\n\r\n", 5)) goto failed;
     return AA_PB_OK;
 
 failed:
     aa_abort(n);
     return rc;
+}
+
+int aa_upload_http(aa_negotiation *n, const aa_session *session, const aa_snapshot *snapshot,
+                   const aa_upload_ids *ids, void *sink_ctx, aa_write sink) {
+    return post(n, session, snapshot, NULL, ids, sink_ctx, sink);
+}
+
+int aa_upload_http_source(aa_negotiation *n, const aa_session *session,
+                          const aa_photo_source *source, const aa_upload_ids *ids,
+                          void *sink_ctx, aa_write sink) {
+    return post(n, session, source ? &source->photo : NULL, source, ids, sink_ctx, sink);
 }

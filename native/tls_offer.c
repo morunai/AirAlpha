@@ -32,11 +32,12 @@ static void shut(SSL *ssl) {
     SSL_set_shutdown(ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
 }
 
-int aa_tls_offer_start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
-                       const aa_snapshot *snapshot, const aa_offer *offer,
-                       uint8_t *out, size_t cap,
-                       SSL *ssl, const char *peer, const char *host,
-                       aa_tls_wait wait, void *wait_ctx) {
+// Without a source the snapshot is used. Either may be NULL, which is refused.
+static int start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
+                 const aa_snapshot *snapshot, const aa_photo_source *source,
+                 const aa_offer *offer, uint8_t *out, size_t cap,
+                 SSL *ssl, const char *peer, const char *host,
+                 aa_tls_wait wait, void *wait_ctx) {
     aa_session now;
     aa_tls_writer writer;
     if (o) memset(o, 0, sizeof *o);
@@ -45,7 +46,10 @@ int aa_tls_offer_start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
                !SSL_pending(ssl) && aa_tls_writer_init(&writer, ssl, peer, &now) &&
                aa_tls_writer_set_wait(&writer, wait, wait_ctx);
     // Without a session this composes nothing and uses up t and n.
-    size_t size = aa_photo_transfer_ask(t, n, same ? &now : NULL, snapshot, offer, out, cap);
+    const aa_session *session = same ? &now : NULL;
+    size_t size = source ?
+        aa_photo_transfer_ask_source(t, n, session, source, offer, out, cap) :
+        aa_photo_transfer_ask(t, n, session, snapshot, offer, out, cap);
     aa_abort(n); // also if t was unusable
     if (!size) return 0;
     if (aa_tls_write(&writer, out, size) || !aa_tls_offer_open(o, t, ssl, peer, host)) {
@@ -54,6 +58,22 @@ int aa_tls_offer_start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
         return 0;
     }
     return 1;
+}
+
+int aa_tls_offer_start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
+                       const aa_snapshot *snapshot, const aa_offer *offer,
+                       uint8_t *out, size_t cap,
+                       SSL *ssl, const char *peer, const char *host,
+                       aa_tls_wait wait, void *wait_ctx) {
+    return start(o, t, n, snapshot, NULL, offer, out, cap, ssl, peer, host, wait, wait_ctx);
+}
+
+int aa_tls_offer_start_source(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
+                              const aa_photo_source *source, const aa_offer *offer,
+                              uint8_t *out, size_t cap,
+                              SSL *ssl, const char *peer, const char *host,
+                              aa_tls_wait wait, void *wait_ctx) {
+    return start(o, t, n, NULL, source, offer, out, cap, ssl, peer, host, wait, wait_ctx);
 }
 
 static aa_tls_offer_status stop(aa_tls_offer *o, aa_tls_offer_status why) {

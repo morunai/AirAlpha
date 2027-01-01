@@ -25,4 +25,9 @@
 int aa_transfer_send(aa_reply *reply, aa_negotiation *, const aa_session *,
                      const aa_snapshot *, const aa_upload_ids *,
                      void *sink_ctx, aa_write sink);
+
+// The same over aa_upload_http_source. AA_PB_SOURCE also means this call wrote nothing.
+int aa_transfer_send_source(aa_reply *reply, aa_negotiation *, const aa_session *,
+                            const aa_photo_source *, const aa_upload_ids *,
+                            void *sink_ctx, aa_write sink);
 #endif

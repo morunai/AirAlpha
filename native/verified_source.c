@@ -125,6 +125,37 @@ int aa_verified_read(void *ctx, uint8_t *dst, size_t n) {
     return AA_PB_OK;
 }
 
+// Between the first pass and the first released byte.
+static int unread(const aa_verified_source *s) {
+    return s->left == s->photo.bytes;
+}
+
+static int prime_source(void *ctx, const char *name, uint64_t bytes) {
+    aa_verified_source *s = ctx;
+    int rc = refused(s);
+    if (rc) return rc;
+    if (!unread(s) || bytes != s->photo.bytes || strcmp(name, s->photo.name))
+        return AA_PB_ARGUMENT;
+    return aa_verified_prime(s);
+}
+
+int aa_verified_as_source(aa_verified_source *s, aa_photo_source *out) {
+    if (!out) return AA_PB_ARGUMENT;
+    *out = (aa_photo_source){0};
+    int rc = refused(s);
+    if (rc) return rc;
+    if (!unread(s)) return AA_PB_ARGUMENT;
+    uint64_t body = aa_body_size(s->photo.name, s->photo.bytes);
+    if (!body || body != s->photo.body_bytes) return AA_PB_UNSUPPORTED;
+    out->photo.bytes = s->photo.bytes;
+    out->photo.body_bytes = body;
+    memcpy(out->photo.name, s->photo.name, sizeof out->photo.name);
+    out->ctx = s;
+    out->prime = prime_source;
+    out->read = aa_verified_read;
+    return AA_PB_OK;
+}
+
 void aa_verified_close(aa_verified_source *s) {
     if (!s || s->self != s) return;
     aa_photo_close(&s->photo);

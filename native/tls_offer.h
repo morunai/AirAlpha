@@ -85,6 +85,13 @@ int aa_tls_offer_start(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
                        SSL *ssl, const char *peer, const char *host,
                        aa_tls_wait wait, void *wait_ctx);
 
+// The same with aa_photo_transfer_ask_source, for a photo that is not in RAM.
+int aa_tls_offer_start_source(aa_tls_offer *o, aa_photo_transfer *t, aa_negotiation *n,
+                              const aa_photo_source *source, const aa_offer *offer,
+                              uint8_t *out, size_t cap,
+                              SSL *ssl, const char *peer, const char *host,
+                              aa_tls_wait wait, void *wait_ctx);
+
 // The last step of aa_tls_offer_start, for a caller that wrote the request itself.
 // Cannot tell where it was written, so prefer aa_tls_offer_start.
 //

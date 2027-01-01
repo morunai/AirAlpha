@@ -78,9 +78,9 @@ typedef struct {
     // Ignore SIGPIPE.
     SSL *ssl;
     const char *peer, *host;     // as for aa_tls_session
-    const aa_snapshot *snapshot; // the selected photo
+    const aa_snapshot *snapshot; // the selected photo, or NULL if source is set
     const aa_offer *offer;       // basename and file_size are ignored, they come
-                                 // from snapshot. New random transfer_id every time
+                                 // from snapshot or source. New random transfer_id every time
     const char *pseudonym, *push_token; // optional, see aa_upload_ids
 
     // Both callbacks are required and return an aa_send_stop: AA_SEND_GO,
@@ -98,6 +98,18 @@ typedef struct {
     // and are checked inside only when they have to wait.
     int (*check)(void *ctx);
     void *ctx;
+
+    // Opt-in, else NULL: the selected photo as a source that is not in RAM, see
+    // aa_verified_as_source. Exactly one of snapshot and source must be set, anything
+    // else is AA_SEND_ARGUMENT. Neither ever stands in for the other.
+    //
+    // It is primed after the consent and before /Upload. If that fails, e.g. because
+    // the first block has changed, the outcome is AA_SEND_NOT_SENT at AA_SEND_AT_ASK.
+    // If it fails later, the upload stops there without its final chunk and the outcome
+    // is AA_SEND_UNKNOWN at AA_SEND_AT_UPLOAD. stop is AA_SEND_FAILED in both cases
+    // unless check gave up too. The status of the source itself has the reason. Its
+    // callbacks run inside aa_send_photo, block it, and must not use ssl or work.
+    const aa_photo_source *source;
 } aa_send_request;
 
 // Scratch space, about 110 KiB, so not for a small stack. Contents are private and

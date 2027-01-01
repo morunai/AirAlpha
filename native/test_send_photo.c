@@ -9,6 +9,7 @@
 #include "test_tls_session.c"
 #undef main
 #include "send_photo.h"
+#include "verified_source.h"
 
 #define OK200 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 #define NO406 "HTTP/1.1 406 No\r\nContent-Length: 2\r\n\r\nno"
@@ -49,6 +50,7 @@ typedef struct {
     uint64_t upload_from, stopped_at; // bytes the client had written by then
     int request, part; // being received, and how much of its answer was said
     int waits, checks, upload_waits, upload_checks, given_up, early_said;
+    int cancel; // the next check gives up
 } receiver;
 
 static uint8_t jpeg[4096], before[4096];
@@ -128,7 +130,7 @@ static int test_wait(void *ctx, int writable) {
 static int test_check(void *ctx) {
     receiver *r = ctx;
     CHECK(!r->given_up);
-    if (++r->checks == r->s->fail_check ||
+    if (++r->checks == r->s->fail_check || r->cancel ||
         (r->s->cancel_accepted && r->work->transfer.negotiation.state == AA_ACCEPTED))
         return give_up(r);
     if (r->request == UPLOAD && ++r->upload_checks == r->s->fail_upload_check) {
@@ -354,7 +356,8 @@ static void refused_before_writing(int v) {
     prepare_receiver(&s, l);
     uint64_t start = written(l.client);
     aa_send_result r;
-    for (int i = 0; i < 9; ++i) {
+    static const aa_photo_source unused;
+    for (int i = 0; i < 10; ++i) {
         aa_send_request q = request_for(l);
         switch (i) {
         case 0: q.ssl = NULL; break;
@@ -364,6 +367,7 @@ static void refused_before_writing(int v) {
         case 4: q.offer = NULL; break;
         case 5: q.wait = NULL; break;
         case 6: q.check = NULL; break;
+        case 9: q.source = &unused; break; // a snapshot as well
         }
         r = aa_send_photo(i == 7 ? NULL : &q, i == 8 ? NULL : &work);
         CHECK(r.outcome == AA_SEND_NOT_SENT && r.stop == AA_SEND_ARGUMENT && !r.stage);
@@ -471,6 +475,180 @@ static void large_photo(int v, const char *dir) {
     }
 }
 
+// The same large photo from a card in memory instead of RAM, through aa_verified_source.
+enum { BLOCK = AA_VERIFIED_BLOCK };
+static struct {
+    uint8_t *data;
+    size_t pos;
+    int is_open, closes, reads, fail_read, cancel_read;
+} card;
+static uint8_t *digests;
+static size_t digests_size;
+static aa_verified_source verified;
+static aa_photo_source source;
+
+static uint32_t card_uid(void *c) { (void)c; return 1; }
+static int card_lookup(void *c, uint32_t id, aa_record *r) {
+    (void)c; (void)id;
+    r->content_type = AA_STILL;
+    strcpy(r->primary, "/mem/DSC01234.JPG");
+    return 0;
+}
+static int card_open(void *c, const char *path, void **file, uint64_t *bytes) {
+    (void)c; (void)path;
+    card.is_open = 1;
+    *file = card.data;
+    *bytes = large.bytes;
+    return 0;
+}
+static int card_read(void *c, void *file, uint8_t *dst, size_t n) {
+    (void)c;
+    CHECK(card.is_open && file == card.data && card.pos + n <= large.bytes);
+    if (++card.reads == card.fail_read) return -1;
+    if (card.reads == card.cancel_read) rx.cancel = 1;
+    memcpy(dst, card.data + card.pos, n);
+    card.pos += n;
+    return 0;
+}
+static void card_close(void *c, void *file) {
+    (void)c;
+    CHECK(card.is_open && file == card.data);
+    card.is_open = 0;
+    ++card.closes;
+}
+static int card_rewind(void *c, void *file) {
+    (void)c; (void)file;
+    card.pos = 0;
+    return 0;
+}
+
+// First pass over an intact card. Returns the number of blocks.
+static int open_source(void) {
+    static const aa_platform platform = {card_uid, card_lookup, card_open, card_read, card_close};
+    uint8_t *data = card.data;
+    memset(&card, 0, sizeof card);
+    card.data = data;
+    memcpy(data, large.data, (size_t)large.bytes);
+    memset(&verified, 0, sizeof verified);
+    aa_photo opened;
+    CHECK(aa_photo_open(&platform, NULL, 1, &opened) == AA_PB_OK);
+    CHECK(aa_verified_open(&verified, &opened, card_rewind, NULL, NULL, digests, digests_size) == AA_PB_OK);
+    CHECK(aa_verified_as_source(&verified, &source) == AA_PB_OK);
+    CHECK(!source.photo.data && source.photo.bytes == large.bytes);
+    CHECK(source.photo.body_bytes == large.body_bytes && !strcmp(source.photo.name, large.name));
+    return card.reads;
+}
+
+// Sends the source once. Whatever arrives must be a beginning of the snapshot's request.
+static aa_send_result send_source(int v, size_t pipe) {
+    script s = accepting;
+    s.with = AA_SEND_CANCELLED;
+    link_ l = connect_pair(v, pipe);
+    prepare_receiver(&s, l);
+    rx.got[UPLOAD] = partial;
+    rx.room[UPLOAD] = room;
+    aa_send_request q = request_for(l);
+    q.snapshot = NULL;
+    q.source = &source;
+    aa_send_result r = aa_send_photo(&q, &work);
+    drain(&rx);
+    CHECK(!ERR_peek_error());
+    CHECK(!work.transfer.held.data && !work.transfer.source.read && !work.transfer.source.ctx);
+    size_t n = rx.size[UPLOAD];
+    CHECK(n <= whole_size && !memcmp(partial, whole, n));
+    CHECK((n == whole_size) == (r.outcome == AA_SEND_ACKNOWLEDGED));
+    if (r.stage < AA_SEND_AT_UPLOAD && rx.request == UPLOAD)
+        CHECK(!n && written(l.client) == rx.upload_from);
+    if (r.outcome != AA_SEND_ACKNOWLEDGED) {
+        uint64_t wire = written(l.client); // no close_notify either
+        SSL_shutdown(l.client);
+        CHECK(written(l.client) == wire);
+    }
+    ERR_clear_error();
+    finish(l);
+    aa_verified_close(&verified);
+    CHECK(card.closes == 1);
+    return r;
+}
+
+static void not_sent(aa_send_result r, aa_send_stop stop) {
+    CHECK(r.outcome == AA_SEND_NOT_SENT && r.stage == AA_SEND_AT_ASK && r.stop == stop);
+    CHECK(!rx.size[UPLOAD]);
+}
+
+static void verified_photo(int v, const uint8_t *ask, size_t ask_size) {
+    for (int i = 0; i < 2; ++i) {
+        int blocks = open_source();
+        aa_send_result r = send_source(v, i ? 65536 : HUGE_PIPE);
+        CHECK(r.outcome == AA_SEND_ACKNOWLEDGED && verified.status == AA_PB_OK);
+        CHECK(card.reads == 2 * blocks && !!rx.upload_waits == i);
+        CHECK(rx.size[ASK] == ask_size && !memcmp(rx.got[ASK], ask, ask_size));
+    }
+    // Used up: neither a new descriptor nor the old one sends it again.
+    aa_photo_source again;
+    CHECK(aa_verified_as_source(&verified, &again) == AA_PB_ARGUMENT && !again.read);
+    not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
+    puts("  verified source: same /Ask and /Upload as the snapshot, once");
+
+    int blocks = open_source();
+    card.data[0] ^= 1;
+    not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
+    CHECK(verified.status == AA_PB_MODIFIED && card.reads == blocks + 1);
+    puts("  first block modified: no byte of /Upload");
+
+    const size_t changed[] = {BLOCK, (size_t)large.bytes / 2, (size_t)large.bytes - 1};
+    for (size_t i = 0; i < 3; ++i) {
+        size_t good = changed[i] / BLOCK * BLOCK;
+        open_source();
+        card.data[changed[i]] ^= 1;
+        aa_send_result r = send_source(v, i ? HUGE_PIPE : 65536);
+        CHECK(r.outcome == AA_SEND_UNKNOWN && r.stage == AA_SEND_AT_UPLOAD);
+        CHECK(r.stop == AA_SEND_FAILED && verified.status == AA_PB_MODIFIED);
+        // All earlier blocks at most, plus framing, and never the final chunk.
+        size_t n = rx.size[UPLOAD];
+        CHECK(n + 8192 > good && n < good + 8192 && n < whole_size - 5);
+        printf("  block %zu modified: stopped after %zu of %zu bytes\n", changed[i] / BLOCK, n, whole_size);
+    }
+
+    // A failed read counts as unsent only while it is.
+    blocks = open_source();
+    card.fail_read = blocks + 1;
+    not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
+    CHECK(verified.status == AA_PB_TRANSFER);
+    open_source();
+    card.fail_read = blocks + 2;
+    aa_send_result r = send_source(v, HUGE_PIPE);
+    CHECK(r.outcome == AA_SEND_UNKNOWN && r.stage == AA_SEND_AT_UPLOAD);
+    // Cancelled while the first block is read.
+    open_source();
+    card.cancel_read = blocks + 1;
+    not_sent(send_source(v, HUGE_PIPE), AA_SEND_CANCELLED);
+    CHECK(card.reads == blocks + 1);
+
+    // A descriptor for another name or size than the opened photo.
+    for (int i = 0; i < 2; ++i) {
+        open_source();
+        if (i) source.photo.name[7] = '5';
+        else source.photo.bytes -= 1;
+        source.photo.body_bytes = aa_body_size(source.photo.name, source.photo.bytes);
+        not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
+        CHECK(card.reads == blocks && verified.status == AA_PB_OK);
+    }
+    // Unusable descriptors are found before /Ask.
+    for (int i = 0; i < 4; ++i) {
+        open_source();
+        switch (i) {
+        case 0: source.read = NULL; break;
+        case 1: source.prime = NULL; break;
+        case 2: source.photo.data = large.data; break; // no fallback to RAM
+        case 3: source.photo.body_bytes += 1; break;
+        }
+        not_sent(send_source(v, HUGE_PIPE), AA_SEND_FAILED);
+        CHECK(!rx.size[ASK] && card.reads == blocks);
+    }
+    puts("  verified source: read errors, cancel, wrong name or size, bad descriptors");
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 4);
     FILE *f = fopen(argv[1], "rb");
@@ -492,6 +670,10 @@ int main(int argc, char **argv) {
     large.data = ram;
     strcpy(large.name, photo.name);
     large.body_bytes = aa_body_size(large.name, large.bytes);
+    digests_size = aa_verified_work_size(large.bytes);
+    digests = malloc(digests_size);
+    card.data = malloc(LARGE_MAX);
+    CHECK(digests && card.data);
     CHECK(OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL));
     puts(OpenSSL_version(OPENSSL_VERSION));
     ca = make(NULL, "AirAlpha test CA", NULL, NULL, -3600, 3600);
@@ -509,8 +691,14 @@ int main(int argc, char **argv) {
         sweep(v, 1);
         refused_before_writing(v);
         large_photo(v, argv[2]);
+        static uint8_t asked[WIDE];
+        size_t ask_size = rx.size[ASK]; // from a snapshot
+        memcpy(asked, rx.got[ASK], ask_size);
+        verified_photo(v, asked, ask_size);
     }
     free(ram);
+    free(card.data);
+    free(digests);
     free(whole);
     free(partial);
     identity *all[] = {&ca, &good};

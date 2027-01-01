@@ -18,7 +18,8 @@ SOURCES = [HERE / f for f in ("test_send_photo.c", "send_photo.c", "tls_discover
                               "tls_offer.c", "tls_photo.c", "tls_reply.c", "tls_writer.c",
                               "tls_session.c", "photo_transfer.c", "transfer.c",
                               "upload_http.c", "upload_reply.c", "negotiation.c",
-                              "snapshot.c", "playback.c", "upload.c")]
+                              "snapshot.c", "verified_source.c", "playback.c",
+                              "upload.c")]
 
 
 def borrow(file, name, **scope):

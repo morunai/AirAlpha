@@ -103,6 +103,19 @@ int aa_verified_prime(aa_verified_source *s);
 // without changing s, unless s had already failed.
 int aa_verified_read(void *s, uint8_t *dst, size_t n);
 
+// Describes s for aa_send_request.source. out gets the name and sizes of the photo that
+// was opened and borrows s, which must stay at its address. Its prime is aa_verified_prime
+// and also refuses another name or size, or an s from which bytes were already released.
+// Returns AA_PB_OK, or with *out zeroed: the status of a failed s, AA_PB_ARGUMENT for a
+// NULL, closed, copied or already read s, AA_PB_UNSUPPORTED for an unusable name or size.
+// Reads nothing. Still call aa_verified_close(s) after the send, and see s->status for why
+// a source failed.
+//
+//   aa_verified_open(&s, ...), aa_verified_as_source(&s, &source)
+//   aa_send_photo with .source = &source and no snapshot
+//   aa_verified_close(&s)
+int aa_verified_as_source(aa_verified_source *s, aa_photo_source *out);
+
 // Idempotent. Ends all reading and keeps status. Returns nothing about delivery.
 void aa_verified_close(aa_verified_source *s);
 #endif

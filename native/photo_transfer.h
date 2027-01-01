@@ -47,6 +47,7 @@ typedef struct {
     aa_snapshot held;    // data is NULL unless an ask is open
     const void *self;    // address of t at the ask
     int stage;
+    aa_photo_source source; // read is NULL unless the open ask was for a source
 } aa_photo_transfer;
 
 // aa_ask with basename and file_size taken from the snapshot. file_size is the
@@ -61,6 +62,14 @@ typedef struct {
 size_t aa_photo_transfer_ask(aa_photo_transfer *t, aa_negotiation *, const aa_session *,
                              const aa_snapshot *, const aa_offer *,
                              uint8_t *out, size_t cap);
+
+// The same for a photo that is not in RAM. The source is bound to t: the send reads from
+// it and from nothing else. source->ctx must stay usable until completion, in place of
+// the RAM above. A later aa_photo_transfer_send can then also return AA_PB_SOURCE:
+// priming failed and nothing was written. Nothing is read from the source here.
+size_t aa_photo_transfer_ask_source(aa_photo_transfer *t, aa_negotiation *, const aa_session *,
+                                    const aa_photo_source *, const aa_offer *,
+                                    uint8_t *out, size_t cap);
 
 // aa_receive for the reply to this ask, with the same rules. Returns the new state.
 // Without an open ask it returns AA_FAILED and changes nothing.
