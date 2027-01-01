@@ -50,7 +50,7 @@ enum {
 // 44 s within 2 s of that, and one that needs 11.5 s to answer after 56 s. With 6 CALLS, and 8
 // for MEMP_NUM_TCP_PCB, the first took 4 s and the last 32 s.
 enum {
-    AA_LWIP_DISCOVER_CALLS = 3,    // connections at a time. lwIP has MEMP_NUM_TCP_PCB, 4. They
+    AA_LWIP_DISCOVER_CALLS = 3,    // connections at a time. lwIP has MEMP_NUM_TCP_PCB, 8. They
                                    // are all over when select returns, for aa_lwip_send
     AA_LWIP_DISCOVER_ATTEMPT = 15, // limit of one. Answers after 11.5 s have been reported
     AA_LWIP_DISCOVER_TURN = 4,     // without progress for so long it ends early if another peer

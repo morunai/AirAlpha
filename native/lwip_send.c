@@ -25,7 +25,7 @@ typedef struct {
     int reading;       // of UPLOAD: all was written
     uint32_t waited, round;
     uint64_t acked;
-    int attempts, keyed, away, awake;
+    int attempts, keyed, away, awake, cancelled;
     uint8_t key[32];   // that answered /Discover
     uint8_t ipv6[16];  // of the peer, also when pin has failed
 } run;
@@ -48,6 +48,7 @@ static int unreachable(run *r) {
 
 // The answer of a caller's callback.
 static int give_up(run *r, int answer) {
+    if (answer == AA_SEND_CANCELLED) r->cancelled = 1; // also if something else came first
     if (!answer || r->stop) return r->stop;
     if (answer == AA_SEND_TIMEOUT || answer == AA_SEND_CANCELLED)
         return r->stop = (aa_send_stop)answer;
@@ -293,12 +294,24 @@ static int rest(run *r, uint32_t ms) {
 
 // Whether another attempt may help. Nothing of /Ask was written yet.
 static int worth_retry(const run *r) {
-    if (r->stop != AA_SEND_FAILED && r->status != AA_LWIP_SEND_NO_SETUP) return 0;
+    if (r->cancelled || (r->stop != AA_SEND_FAILED && r->status != AA_LWIP_SEND_NO_SETUP)) return 0;
     switch (r->status) {
     case AA_LWIP_STREAM_RESET: case AA_LWIP_CONNECT_START:
     case AA_LWIP_SEND_CLOSED: case AA_LWIP_SEND_NO_SETUP: return 1;
     default: return 0;
     }
+}
+
+// The second connection, a few times if need be.
+static int connect_again(run *r) {
+    for (r->attempts = 1; connect_tls(r); ++r->attempts) {
+        if (!worth_retry(r) || r->attempts == AA_LWIP_SEND_ATTEMPTS) return r->stop;
+        release(r);
+        r->stop = AA_SEND_GO;
+        r->status = r->error = 0;
+        if (rest(r, AGAIN_MS)) return r->stop;
+    }
+    return 0;
 }
 
 // The callbacks of aa_send_photo_two_sessions.
@@ -336,16 +349,7 @@ static int send_connect(void *ctx, SSL **ssl) {
     run *r = ctx;
     finish(r);
     release(r);
-    if (r->stop || rest(r, 0)) return r->stop;
-    for (;;) {
-        ++r->attempts;
-        if (!connect_tls(r)) break;
-        if (!worth_retry(r) || r->attempts == AA_LWIP_SEND_ATTEMPTS) return r->stop;
-        release(r);
-        r->stop = AA_SEND_GO;
-        r->status = r->error = 0;
-        if (rest(r, AGAIN_MS)) return r->stop;
-    }
+    if (r->stop || rest(r, 0) || connect_again(r)) return r->stop;
     enter(r, ASK);
     *ssl = r->ssl;
     return AA_SEND_GO;

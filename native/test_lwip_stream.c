@@ -966,8 +966,68 @@ static void case_repeat(void) {
     settle(250);
     CHECK(tcp_out > before && !c.pcb->nrtx);
     settle(20000);
-    CHECK(c.pcb->nrtx && tcp_out - before <= 10 + c.pcb->nrtx);
+    CHECK(c.pcb->nrtx && tcp_out - before <= 30 + c.pcb->nrtx); // 10 fast, then one each second
     drop_out = drop_in = 0;
+    end(&c, AA_LWIP_STREAM_CLOSED);
+}
+
+// The peer is back after a while: the upload goes on soon, whatever lwIP's own timeout is by then.
+static void case_back(void) {
+    for (uint32_t gone = 2000; gone <= 10000; gone += 2000) {
+        conn c;
+        begin(&c, 0);
+        CHECK(put_bytes(&c, 0, 50000) == 50000);
+        drop_out = drop_in = 1;
+        uint32_t start = now_ms;
+        while (now_ms - start < gone) { turn(); aa_lwip_stream_ready(c.s, 0); }
+        drop_out = drop_in = 0;
+        start = now_ms;
+        while (c.pcb->unacked || c.pcb->unsent) { turn(); aa_lwip_stream_ready(c.s, 0); }
+        if (now_ms - start > 2000) fprintf(stderr, "%u ms after %u ms\n", now_ms - start, gone);
+        CHECK(peer.received == 50000 && now_ms - start <= 2000);
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
+}
+
+// The owner was busy, e.g. with the card, while ACKs came in: nothing was lost.
+static void case_busy(void) {
+    enum { TOTAL = 1000000 };
+    conn c;
+    size_t sent = 0;
+    begin(&c, 0);
+    tell(WIDE, 0);
+    for (int i = 0; sent < TOTAL; ++i) {
+        wait_ready(&c, 1);
+        sent += (size_t)put_bytes(&c, sent, LWIP_MIN(TOTAL - sent, 16384));
+        if (i % 4 == 3) { now_ms += 150; aa_lwip_stream_ready(c.s, 1); }
+    }
+    settle(2000);
+    const aa_lwip_stream_stats s = aa_lwip_stream_get_stats(c.s);
+    if (s.repeats > 3) fprintf(stderr, "%u repeats\n", s.repeats);
+    CHECK(peer.received == TOTAL && s.repeats <= 3);
+    end(&c, AA_LWIP_STREAM_CLOSED);
+}
+
+// The window has no room for a segment that is to be repeated, and then it is acknowledged after
+// all. lwIP would assert on its next tick.
+static void case_persist(void) {
+    conn c;
+    begin(&c, 0);
+    CHECK(put_bytes(&c, 0, 30000) == 30000);
+    settle(1000);
+    drop_in = 1;
+    CHECK(put_bytes(&c, 30000, 1000) == 1000);
+    turn();
+    CHECK(c.pcb->unacked && !c.pcb->unsent && tcp_rexmit(c.pcb) == ERR_OK);
+    c.pcb->snd_wnd = 100;
+    CHECK(tcp_output(c.pcb) == ERR_OK && c.pcb->persist_backoff && c.pcb->unsent);
+    drop_in = 0;
+    tell(SEND, 10); // comes with the ACK
+    settle(2000);
+    CHECK(peer.received == 31000 && !c.pcb->unsent && !c.pcb->persist_backoff);
+    CHECK(put_bytes(&c, 31000, 5000) == 5000);
+    settle(1000);
+    CHECK(peer.received == 36000);
     end(&c, AA_LWIP_STREAM_CLOSED);
 }
 
@@ -1054,7 +1114,7 @@ static void case_wide(void) {
         lossy = creep = 0;
         const aa_lwip_stream_stats s = aa_lwip_stream_get_stats(c.s);
         CHECK(s.unacked <= TOTAL && s.acked + s.unacked == TOTAL);
-        if (round % 5 != 4 && !(round & 1)) CHECK(s.repeats <= (round % 7 == 3) && !s.lwip_repeats);
+        if (round % 5 != 4 && !(round & 1)) CHECK(s.repeats <= (round % 7 == 3 ? 4 : 0) && !s.lwip_repeats);
         end(&c, AA_LWIP_STREAM_CLOSED);
     }
 }
@@ -1577,7 +1637,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"write-wait", case_write_wait}, {"read-wait", case_read_wait}, {"no-memory", case_no_memory},
     {"fin", case_fin}, {"reset", case_reset}, {"gate", case_gate},
     {"link-loss", case_link_loss}, {"held-packets", case_held_packets},
-    {"repeat", case_repeat}, {"append", case_append}, {"wide", case_wide}, {"claims", case_claims},
+    {"repeat", case_repeat}, {"back", case_back}, {"busy", case_busy}, {"persist", case_persist},
+    {"append", case_append}, {"wide", case_wide}, {"claims", case_claims},
     {"away", case_away}, {"finish", case_finish}, {"close", case_close}, {"close-inside", case_close_inside},
     {"close-in-attach", case_close_in_attach},
     {"tls12", case_tls12}, {"tls13", case_tls13}, {"tls-deadline", case_tls_deadline},

@@ -16,8 +16,10 @@ _Static_assert(AA_LWIP_STREAM_RX == TCP_WND, "the ring must hold one receive win
 _Static_assert(TCP_SLOW_INTERVAL == 100, "on_poll");
 
 // Milliseconds without an ACK beyond the usual before a repeat, and more for a lone segment,
-// whose ACK may be delayed. The next repeats wait twice, three times as long and so on.
-enum { LATE = 30, LATE_LONE = 100, REPEATS = 10 };
+// whose ACK may be delayed. The next repeats wait twice, three times as long and so on. After
+// REPEATS of them they go on at a slow pace, as the peer may be back at any time, and lwIP's own
+// timeout has become long by then.
+enum { LATE = 30, LATE_LONE = 100, REPEATS = 10, SLOW = 1000 };
 
 // The zone is the netif index, so the index must still lead to the same netif. A removed
 // netif is only compared here, never read.
@@ -176,11 +178,20 @@ static int lwip_repeated(aa_lwip_stream *s, const struct tcp_pcb *pcb) {
 // Queues a repeat if it is time for one. What follows is then often lost too.
 static int repeat_late(aa_lwip_stream *s) {
     const struct tcp_seg *first = s->pcb->unacked;
-    if (lwip_repeated(s, s->pcb) || !first || s->quiet >= REPEATS) return 0;
-    uint32_t late = (s->usual + (first->next ? LATE : LATE_LONE)) * (s->quiet + 1u);
-    uint32_t time = silence(s);
-    if (time < late || on_air(s, time) < late) return 0;
-    ++s->quiet;
+    // Only silence that the owner was there for: after a pause ACKs may still wait to be read.
+    uint32_t now = sys_now(), since = now - s->looked;
+    s->looked = now;
+    s->watched += LWIP_MIN(since, TCP_TMR_INTERVAL); // the owner wakes up at least as often
+    if (lwip_repeated(s, s->pcb) || !first) return 0;
+    if (s->quiet < REPEATS) {
+        uint32_t late = (s->usual + (first->next ? LATE : LATE_LONE)) * (s->quiet + 1u);
+        uint32_t time = LWIP_MIN(silence(s), s->watched);
+        if (time < late || on_air(s, time) < late) return 0;
+        ++s->quiet;
+    } else {
+        since = now - s->repeated;
+        if (since < SLOW || on_air(s, since) < SLOW / 2) return 0;
+    }
     s->repeated = sys_now();
     if (!s->holes) {
         s->holes = 1;
@@ -188,6 +199,12 @@ static int repeat_late(aa_lwip_stream *s) {
     }
     repeat(s, s->pcb);
     return 1;
+}
+
+// Silence starts now.
+static void hear(aa_lwip_stream *s, uint32_t now) {
+    s->heard = s->looked = now;
+    s->watched = 0;
 }
 
 // Learns from an ACK how long silence usually lasts: round trip, delayed ACKs and all.
@@ -202,7 +219,7 @@ static void learn(aa_lwip_stream *s, uint32_t now) {
     if (early) s->holes = 0;
     if (early || (clean && !s->holes)) s->usual = LWIP_MAX(gap, s->usual - s->usual / 32);
     s->alone = 0;
-    s->heard = now;
+    hear(s, now);
 }
 
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t length) {
@@ -210,6 +227,9 @@ static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t length) {
     learn(s, sys_now());
     s->acked += length;
     s->stalled = s->quiet = s->tries = 0;
+    // lwIP starts this timer for a repeat that the peer's window has no room for, does not stop
+    // it when that is acknowledged after all, and then asserts.
+    if (!pcb->unsent) pcb->persist_backoff = 0;
     // As in RFC 6582: an ACK for only a part of what was sent before the loss.
     if (s->holes && TCP_SEQ_LT(pcb->lastack, s->recover)) repeat(s, pcb);
     else s->holes = 0;
@@ -276,7 +296,7 @@ static int bio_write(BIO *bio, const char *in, int size) {
     size_t done = 0;
     err_t err = ERR_OK;
     if (!waiting(s)) {
-        s->heard = sys_now();
+        hear(s, sys_now());
         s->alone = 1;
     }
     while (done < (size_t)size && has_room(s)) {
@@ -390,7 +410,7 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
     s->pcb = pcb;
     s->error = 0;
     s->stalled = s->eof = s->finishing = s->quiet = s->tries = s->holes = 0;
-    s->heard = sys_now();
+    hear(s, sys_now());
     s->present = NULL;
     // The largest window the peer has ever announced, which tcp_write takes half of for the
     // size of a segment. It asserts if that is less than what an earlier, smaller window made
@@ -443,7 +463,7 @@ int aa_lwip_stream_finish(aa_lwip_stream *s) {
     }
     // Without memory lwIP would send the FIN later by itself, and not ask may_append.
     if ((s->pcb->state == ESTABLISHED || s->pcb->state == CLOSE_WAIT) && may_append(s->pcb)) {
-        if (!waiting(s)) s->heard = sys_now();
+        if (!waiting(s)) hear(s, sys_now());
         s->busy = 1;
         tcp_shutdown(s->pcb, 0, 1);
         s->busy = 0;

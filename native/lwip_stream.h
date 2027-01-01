@@ -95,6 +95,8 @@ typedef struct {
     uint8_t alone;          // nothing was on its way before that
     uint32_t usual, least;  // ms from there to the next ACK, without loss
     uint32_t repeated;      // sys_now() of the last repeat
+    uint32_t looked;        // and of the last look for one
+    uint32_t watched;       // ms of silence that the owner was there for
     uint32_t (*present)(void *ctx, uint32_t ms);
     uint32_t repeats, lwip_repeats, longest;
     uint64_t written, acked;
