@@ -117,6 +117,18 @@ SSL *aa_tls_client_new(int fd, const char *peer, const char *pem, size_t pem_siz
     return ssl;
 }
 
+SSL *aa_tls_client_new_bio(BIO *bio, const char *peer, const char *pem, size_t pem_size) {
+    if (!bio) return NULL;
+    ERR_set_mark();
+    SSL *ssl = configure(peer, pem, pem_size);
+    if (ssl)
+        SSL_set_bio(ssl, bio, bio); // takes the one reference for both directions
+    else
+        BIO_free_all(bio); // as SSL_free would
+    ERR_pop_to_mark();
+    return ssl;
+}
+
 static int verified(SSL *ssl) {
     return SSL_is_init_finished(ssl) && SSL_version(ssl) >= TLS1_2_VERSION &&
            SSL_get0_peer_certificate(ssl) && SSL_get_verify_result(ssl) == X509_V_OK &&

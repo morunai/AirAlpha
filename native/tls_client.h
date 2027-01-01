@@ -7,6 +7,7 @@
 // OpenSSL 3 copy linked into this library.
 //
 //   aa_tls_client_new         on a socket that is already connected
+//   aa_tls_client_new_bio     or on another transport, such as a userspace TCP stack
 //   aa_tls_client_handshake   until READY, on WANT_* wait for the socket
 //   aa_tls_session            still required before any request
 //   aa_tls_client_free        always, also after FAILED
@@ -38,13 +39,26 @@ typedef enum {
 // Disables openssl.cnf for this OpenSSL copy, unless it was loaded before.
 SSL *aa_tls_client_new(int fd, const char *peer, const char *pem, size_t pem_size);
 
+// The same connection over a transport that is not a socket. peer, pem, pem_size,
+// verification, limits and result are as for aa_tls_client_new.
+// bio: connected, from this same OpenSSL copy, for reading and writing. It must be
+//   fresh: not used by another SSL or BIO chain, with one reference, held by the caller.
+//   That reference is ALWAYS taken, also when NULL is returned, so do not use or free
+//   bio afterwards. aa_tls_client_free frees it, or this call itself on failure.
+//   What lies under the BIO is released only if its own free callback does that.
+//   It must never block and must set the BIO retry flags when it cannot proceed. This
+//   cannot be checked here. Without the flags the handshake fails instead of waiting.
+// NULL bio returns NULL. Performs no TLS I/O.
+SSL *aa_tls_client_new_bio(BIO *bio, const char *peer, const char *pem, size_t pem_size);
+
 // One step, never waits. There is no clock here: use one absolute deadline for the
 // whole handshake, check it before every step, and call aa_tls_client_free once it
 // has passed. FAILED and READY are returned again without I/O. READY becomes FAILED
 // once the connection is marked as shut down.
+// On a BIO, WANT_* means that it asked for a retry, in that direction.
 // A step that does I/O clears this thread's OpenSSL error queue, as SSL_get_error requires.
 aa_tls_client_status aa_tls_client_handshake(SSL *ssl);
 
-// Sends nothing, not even close_notify, and leaves the socket open. NULL is ignored.
+// Sends nothing, not even close_notify, and leaves a socket given as fd open. NULL is ignored.
 void aa_tls_client_free(SSL *ssl);
 #endif
