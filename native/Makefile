@@ -70,3 +70,129 @@ check: $(LIBRARY)
 	@echo 'Unresolved runtime symbols:'
 	@awk 'NF == 2 && ($$1 == "U" || $$1 == "w") { need[$$2] = 1 } NF == 3 { have[$$3] = 1 } \
 	    END { for (s in need) if (!(s in have)) print "  " s }' $(BUILD)/symbols.txt | sort
+
+# Opt-in: the TLS modules plus the modules above, for a real glibc AArch64
+# target. Never part of `make`. See BUILD.md.
+#
+#   make tls-aarch64 TLS_SYSROOT=dir TLS_OPENSSL_INCLUDE=dir TLS_OPENSSL_LIB=dir
+#
+# Only headers from those directories and the compiler itself are accepted. The
+# result is still a static library: nothing is linked or run.
+
+TLS_MODULES = tls_session tls_writer tls_photo tls_reply tls_offer tls_discover
+TLS_BUILD = $(BUILD)/tls-aarch64
+TLS_OBJECTS = $(TLS_MODULES:%=$(TLS_BUILD)/%.o) $(MODULES:%=$(TLS_BUILD)/%.o)
+TLS_LIBRARY = $(TLS_BUILD)/libairalpha-tls.a
+# Replaces members in place instead of appending to an existing archive.
+TLS_ARFLAGS = $(subst q,r,$(ARFLAGS))
+
+override TLS_SYSROOT := $(patsubst %/,%,$(TLS_SYSROOT))
+override TLS_OPENSSL_INCLUDE := $(patsubst %/,%,$(TLS_OPENSSL_INCLUDE))
+override TLS_OPENSSL_LIB := $(patsubst %/,%,$(TLS_OPENSSL_LIB))
+export TLS_SYSROOT TLS_OPENSSL_INCLUDE TLS_OPENSSL_LIB
+
+# Shared OpenSSL libraries are preferred. Both must be of the same kind.
+TLS_KIND = $(firstword $(foreach k,so.3 a,$(if $(wildcard \
+	$(TLS_OPENSSL_LIB)/libssl.$(k)),$(if $(wildcard $(TLS_OPENSSL_LIB)/libcrypto.$(k)),$(k)))))
+TLS_SSL = $(TLS_OPENSSL_LIB)/libssl.$(TLS_KIND)
+TLS_CRYPTO = $(TLS_OPENSSL_LIB)/libcrypto.$(TLS_KIND)
+TLS_LIBC = $(firstword $(wildcard $(foreach d,lib/aarch64-linux-gnu usr/lib/aarch64-linux-gnu \
+	lib64 usr/lib64 lib usr/lib,$(TLS_SYSROOT)/$(d)/libc.so.6)))
+# Older glibc releases keep threads and dlopen outside libc.so.6.
+TLS_RUNTIME = $(TLS_LIBC) $(sort $(wildcard $(addprefix $(dir $(TLS_LIBC)),libpthread.so.0 \
+	libdl.so.2 libm.so.6 ld-linux-aarch64.so.1) $(TLS_SYSROOT)/lib/ld-linux-aarch64.so.1))
+
+TLS_CFLAGS = $(filter-out -ffreestanding -nostdlibinc,$(CFLAGS)) --sysroot=$(TLS_SYSROOT) \
+	-isystem $(TLS_OPENSSL_INCLUDE) -isystem $(TLS_OPENSSL_INCLUDE)/aarch64-linux-gnu
+
+.PHONY: tls-aarch64 tls-paths tls-inputs
+
+tls-aarch64: $(TLS_LIBRARY)
+	@echo 'Built $(TLS_LIBRARY) (static library, not linked or run)'
+
+# Reports every bad path at once, before any path reaches a compiler.
+tls-paths:
+	@bad=0; fail() { echo "error: $$*" >&2; bad=1; }; \
+	for name in TLS_SYSROOT TLS_OPENSSL_INCLUDE TLS_OPENSSL_LIB; do \
+	    eval "value=\$$$$name"; \
+	    case "$$value" in \
+	        '') fail "$$name is not set (absolute target directory required)";; \
+	        *[!A-Za-z0-9_./+@=,-]*) fail "$$name contains unsupported characters";; \
+	        /*) [ -d "$$value" ] || fail "$$name is not a directory: $$value";; \
+	        *) fail "$$name must be an absolute path: $$value";; \
+	    esac; \
+	done; \
+	[ $$bad = 0 ] || exit 1
+
+tls-inputs: tls-paths
+	@bad=0; fail() { echo "error: $$*" >&2; bad=1; }; \
+	mkdir -p $(TLS_BUILD) || exit 1; \
+	for header in stdio.h string.h errno.h features.h; do \
+	    [ -f $(TLS_SYSROOT)/usr/include/$$header ] || \
+	        fail "no glibc header $(TLS_SYSROOT)/usr/include/$$header"; \
+	done; \
+	for header in ssl.h err.h evp.h x509.h x509v3.h opensslv.h; do \
+	    [ -f $(TLS_OPENSSL_INCLUDE)/openssl/$$header ] || \
+	        fail "no OpenSSL header $(TLS_OPENSSL_INCLUDE)/openssl/$$header"; \
+	done; \
+	[ -n '$(TLS_LIBC)' ] || fail 'no glibc libc.so.6 in TLS_SYSROOT'; \
+	[ -n '$(TLS_KIND)' ] || \
+	    fail 'TLS_OPENSSL_LIB needs libssl and libcrypto, both .so.3 or both .a'; \
+	for lib in $(TLS_RUNTIME) $(if $(TLS_KIND),$(TLS_SSL) $(TLS_CRYPTO)); do \
+	    { $(OBJDUMP) -f $$lib > $(TLS_BUILD)/format.txt && \
+	      awk '/file format/ { n++; if ($$NF != "elf64-littleaarch64") bad = 1 } \
+	          END { exit bad || !n }' $(TLS_BUILD)/format.txt; } || \
+	        fail "not AArch64 little-endian ELF: $$lib"; \
+	done; \
+	if [ '$(TLS_KIND)' = so.3 ]; then \
+	    $(OBJDUMP) -p $(TLS_SSL) | grep -q 'NEEDED.*libcrypto\.so\.3$$' || \
+	        fail 'libssl.so.3 does not depend on libcrypto.so.3'; \
+	fi; \
+	[ $$bad = 0 ] || exit 1
+	@printf '%s\n' '#include <features.h>' '#include <openssl/opensslv.h>' \
+	    '#include <openssl/opensslconf.h>' \
+	    '#if defined(__APPLE__) || !defined(__linux__) || !defined(__GLIBC__)' \
+	    '#error TLS_SYSROOT does not hold Linux glibc headers' '#endif' \
+	    '#if OPENSSL_VERSION_MAJOR != 3' \
+	    '#error TLS_OPENSSL_INCLUDE does not hold OpenSSL 3 headers' '#endif' \
+	    '#if defined(OPENSSL_SYS_MACOSX) || !defined(SIXTY_FOUR_BIT_LONG)' \
+	    '#error OpenSSL headers were not configured for 64-bit Linux' '#endif' \
+	    'AA_VERSION OPENSSL_VERSION_TEXT' > $(TLS_BUILD)/probe.c
+	@$(CC) $(TLS_CFLAGS) -E -P $(TLS_BUILD)/probe.c -o $(TLS_BUILD)/probe.txt
+	@version=$$(sed -n 's/^AA_VERSION "\(.*\)"$$/\1/p' $(TLS_BUILD)/probe.txt); \
+	[ -n "$$version" ] && grep -aqF -e "$$version" $(TLS_CRYPTO) || { \
+	    echo "error: headers are '$$version' but $(TLS_CRYPTO) is not" >&2; exit 1; }
+
+# tls-inputs is phony, so objects from an earlier sysroot are never reused.
+$(TLS_OBJECTS): $(TLS_BUILD)/%.o: %.c tls-inputs
+	$(CC) $(TLS_CFLAGS) -MD -MF $(@:.o=.d) -c $< -o $@
+	@tr -s ' \\' '\n\n' < $(@:.o=.d) | awk -v sys=$(TLS_SYSROOT)/ \
+	    -v ssl=$(TLS_OPENSSL_INCLUDE)/ -v cc="$$($(CC) -print-resource-dir)/" ' \
+	    !/^\// || /:$$/ || index($$0, ssl) == 1 || index($$0, cc) == 1 { next } \
+	    index($$0, sys) == 1 && (!/\/openssl\// || index(ssl, sys) == 1) { next } \
+	    { print "error: header from outside the target inputs: " $$0; bad = 1 } \
+	    END { exit bad }' >&2
+
+# Everything the modules need must be exported by the supplied libraries, and
+# shared OpenSSL must not need a newer glibc than the sysroot has.
+$(TLS_LIBRARY): $(TLS_OBJECTS) FORCE
+	@$(OBJDUMP) -f $(TLS_OBJECTS) > $(TLS_BUILD)/formats.txt
+	@awk '/file format/ { n++; if ($$NF != "elf64-littleaarch64") bad = 1 } \
+	    END { if (bad || n != $(words $(TLS_OBJECTS))) { \
+	        print "error: expected $(words $(TLS_OBJECTS)) AArch64 ELF objects"; exit 1 } }' \
+	    $(TLS_BUILD)/formats.txt >&2
+	@$(NM) -g $(TLS_OBJECTS) > $(TLS_BUILD)/modules.txt
+	@$(NM) $(if $(filter a,$(TLS_KIND)),-g,-D) $(TLS_SSL) $(TLS_CRYPTO) > $(TLS_BUILD)/openssl.txt
+	@$(NM) -D $(TLS_RUNTIME) > $(TLS_BUILD)/runtime.txt
+	@awk -v shared=$(filter so.3,$(TLS_KIND)) ' \
+	    FNR == 1 { file++ } { sub(/@@/, "@") } \
+	    NF == 3 { have[$$3] = 1; sub(/@.*/, "", $$3); have[$$3] = 1 } \
+	    NF == 2 && $$1 == "U" && file == 1 { need[$$2] = 1 } \
+	    NF == 2 && $$1 == "U" && file == 2 && $$2 ~ /@GLIBC_/ { need[$$2] = 1; versions++ } \
+	    END { for (s in need) if (!(s in have)) { \
+	            print "error: not provided by the target libraries: " s; bad = 1 } \
+	        if (shared != "" && !versions) { \
+	            print "error: $(NM) reported no glibc versions for OpenSSL"; bad = 1 } \
+	        exit bad }' $(TLS_BUILD)/modules.txt $(TLS_BUILD)/openssl.txt \
+	    $(TLS_BUILD)/runtime.txt >&2
+	$(AR) $(TLS_ARFLAGS) $@ $(TLS_OBJECTS)
