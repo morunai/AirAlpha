@@ -20,7 +20,7 @@ The current build uses Clang and the macOS command line tools. Run from the repo
 ```sh
 make -C native BUILD="$PWD/build"
 for test in native/test_*.py; do
-    case "$test" in native/test_tls_*|native/test_send_photo.py) continue ;; esac
+    case "$test" in native/test_tls_*|native/test_send_photo.py|native/test_verified_source.py) continue ;; esac
     python3 "$test" || exit 1
 done
 clang -std=c11 -Wall -Wextra -Werror native/discovery.c native/test_discovery.c -o build/test_discovery
@@ -31,10 +31,10 @@ The archive in `build/libairalpha.a` contains relocatable ARM64 objects. The bui
 
 ## Optional TLS check on macOS
 
-With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the TLS checks separately from the portable tests.
+With Homebrew OpenSSL 3 at `/opt/homebrew/opt/openssl@3`, run the TLS and verified reader checks separately from the portable tests.
 
 ```sh
-for test in native/test_tls_*.py native/test_send_photo.py; do python3 "$test" || exit 1; done
+for test in native/test_tls_*.py native/test_send_photo.py native/test_verified_source.py; do python3 "$test" || exit 1; done
 ```
 
 These tests use temporary certificates with in-memory transports or anonymous local Unix socket pairs. They require no network or camera. Build output stays in local `airalpha-tls*` directories.
