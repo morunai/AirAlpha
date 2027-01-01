@@ -1,8 +1,10 @@
 #include "send_photo.h"
+#include <openssl/err.h>
 #include <string.h>
 
 typedef struct {
     const aa_send_request *req;
+    aa_send_confirm confirm; // NULL for aa_send_photo
     aa_send_stop stop; // first reason to give up that a callback gave
     aa_tls_reply *early; // only during /Upload
     aa_reply *reply;
@@ -129,6 +131,27 @@ static void upload(control *c, aa_photo_transfer *t, aa_send_result *out) {
                    t->reply.outcome == AA_REPLY_REJECTED ? AA_SEND_REJECTED : AA_SEND_UNKNOWN;
 }
 
+// After the confirmation, which may have taken long. True if ssl is still the verified
+// connection of `then`, open, and with nothing to read: the receiver owes no answer, and
+// anything it sent could be taken for the answer to /Ask.
+static int unchanged(const aa_send_request *q, const aa_session *then) {
+    aa_session now;
+    unsigned char byte;
+    // First, so that nothing is read from another connection.
+    if (!aa_tls_session(q->ssl, q->peer, q->host, &now) || now.id != then->id ||
+        memcmp(now.peer_key, then->peer_key, sizeof now.peer_key)) return 0;
+    ERR_clear_error();
+    int n = SSL_peek(q->ssl, &byte, 1);
+    int quiet = n <= 0 && SSL_get_error(q->ssl, n) == SSL_ERROR_WANT_READ;
+    ERR_clear_error();
+    return quiet; // aa_tls_offer_start verifies the session once more
+}
+
+static int confirmed(control *c, const aa_negotiation *n) {
+    const aa_send_receiver_hint hint = {n->receiver_name, n->receiver_model};
+    return !give_up(c, c->confirm(c->req->ctx, &hint)) && !stopped(c);
+}
+
 static void run(control *c, aa_send_work *w, aa_send_result *out) {
     const aa_send_request *q = c->req;
     aa_tls_discover d;
@@ -147,6 +170,13 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
     out->system_error = d.system_error;
     if (out->tls_status == AA_TLS_DISCOVER_REFUSED) out->outcome = AA_SEND_REFUSED;
     if (out->tls_status != AA_TLS_DISCOVER_DISCOVERED || stopped(c)) return;
+    if (c->confirm) {
+        if (!confirmed(c, &w->negotiation)) return;
+        if (!unchanged(q, &session)) {
+            out->tls_status = AA_TLS_DISCOVER_MISMATCH;
+            return;
+        }
+    }
 
     out->stage = AA_SEND_AT_ASK;
     out->http_status = out->tls_status = 0;
@@ -166,14 +196,15 @@ static void run(control *c, aa_send_work *w, aa_send_result *out) {
     if (out->tls_status == AA_TLS_OFFER_ACCEPTED) upload(c, &w->transfer, out);
 }
 
-aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
+static aa_send_result send_photo(const aa_send_request *req, aa_send_work *work,
+                                 aa_send_confirm confirm) {
     aa_send_result out = {0};
     if (!req || !work || !req->ssl || !req->peer || !req->host ||
         !req->snapshot == !req->source || !req->offer || !req->wait || !req->check) {
         out.stop = AA_SEND_ARGUMENT;
         return out;
     }
-    control c = {.req = req};
+    control c = {.req = req, .confirm = confirm};
     memset(&work->transfer, 0, sizeof work->transfer);
     aa_negotiation_init(&work->negotiation);
     run(&c, work, &out);
@@ -183,4 +214,14 @@ aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
     if (out.stage != AA_SEND_AT_START && out.outcome != AA_SEND_ACKNOWLEDGED)
         SSL_set_shutdown(req->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
     return out;
+}
+
+aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work) {
+    return send_photo(req, work, NULL);
+}
+
+aa_send_result aa_send_photo_confirmed(const aa_send_request *req, aa_send_work *work,
+                                       aa_send_confirm confirm) {
+    if (!confirm) return (aa_send_result){.stop = AA_SEND_ARGUMENT};
+    return send_photo(req, work, confirm);
 }

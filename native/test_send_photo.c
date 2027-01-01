@@ -27,8 +27,19 @@ static const char found[] =
     "\x08\x0b\x22" "\0\0\0\0\0\0\x01\x01" "\0\0\0\0\0\0\0\x03"
     "\0\0\0\0\0\0\0\0" "\0\0\0\0\0\0\0\x29";
 
+// The same with a ReceiverModelName.
+static const char found_model[] =
+    "HTTP/1.1 200 OK\r\nContent-Length: 111\r\n\r\n"
+    "bplist00" "\xd2\x01\x02\x03\x04" "\x5f\x10\x14" "ReceiverComputerName"
+    "\x5f\x10\x11" "ReceiverModelName" "\x56" "iPhone" "\x5a" "iPhone17,1"
+    "\x08\x0d\x24\x38\x3f" "\0\0\0\0\0\0\x01\x01" "\0\0\0\0\0\0\0\x05"
+    "\0\0\0\0\0\0\0\0" "\0\0\0\0\0\0\0\x4a";
+
 typedef struct { const char *p; size_t n; int then; } answer;
 #define SAY(s) {s, sizeof s - 1, 0}
+
+// What happens while the user is asked. Zero: aa_send_photo, which does not ask.
+enum { YES = 1, NO, YES_TOO_LATE, YES_BUT_CLOSED, YES_BUT_EARLY_REPLY, YES_BUT_SWAPPED };
 
 // What the receiver does, and when the sender's callbacks give up. Zero: never.
 typedef struct {
@@ -38,6 +49,7 @@ typedef struct {
     int fail_upload_wait, fail_upload_check;
     answer last_word;        // said just before fail_upload_check gives up
     int cancel_accepted;     // check cancels as soon as consent is there
+    int confirm;             // what test_confirm does
     int with;                // what the callback returns
 } script;
 
@@ -51,6 +63,10 @@ typedef struct {
     int request, part; // being received, and how much of its answer was said
     int waits, checks, upload_waits, upload_checks, given_up, early_said;
     int cancel; // the next check gives up
+    int confirms;
+    uint64_t confirmed_at; // bytes the client had written by then
+    aa_send_request *q;    // for YES_BUT_SWAPPED
+    SSL *other;
 } receiver;
 
 static uint8_t jpeg[4096], before[4096];
@@ -140,6 +156,24 @@ static int test_check(void *ctx) {
     return 0;
 }
 
+static int test_confirm(void *ctx, const aa_send_receiver_hint *hint) {
+    receiver *r = ctx;
+    CHECK(!r->given_up && !r->confirms++ && r->request == ASK);
+    drain(r);
+    CHECK(r->size[DISCOVER] && !r->size[ASK]);
+    CHECK(!strcmp(hint->name, "iPhone"));
+    CHECK(!strcmp(hint->model, r->s->to[DISCOVER].p == found_model ? "iPhone17,1" : ""));
+    r->confirmed_at = written(r->client);
+    switch (r->s->confirm) {
+    case NO: return give_up(r);
+    case YES_TOO_LATE: r->cancel = 1; break;
+    case YES_BUT_CLOSED: SSL_shutdown(r->server); break;
+    case YES_BUT_EARLY_REPLY: say(r, OK200, sizeof OK200 - 1); break;
+    case YES_BUT_SWAPPED: r->q->ssl = r->other; break;
+    }
+    return AA_SEND_GO;
+}
+
 static link_ connect_pair(int version, size_t pipe) {
     setup s = base(version);
     link_ l = prepare(&s);
@@ -182,8 +216,11 @@ static aa_send_result play(int version, const script *s) {
     prepare_receiver(s, l);
     aa_send_request q = request_for(l);
     uint64_t start = written(l.client);
-    aa_send_result r = aa_send_photo(&q, &work);
+    aa_send_result r = s->confirm ? aa_send_photo_confirmed(&q, &work, test_confirm) :
+                                    aa_send_photo(&q, &work);
 
+    // Not one byte more unless the user said yes in time to an unchanged connection.
+    if (rx.confirms && s->confirm != YES) CHECK(written(l.client) == rx.confirmed_at);
     if (!(SSL_get_shutdown(l.server) & SSL_SENT_SHUTDOWN)) drain(&rx);
     CHECK(!ERR_peek_error());
     // The snapshot is unchanged and let go of.
@@ -324,6 +361,76 @@ static void answers(int v) {
     s.with = -1;
     expect(v, "wait failed during the upload", s,
            AA_SEND_UNKNOWN, AA_SEND_AT_UPLOAD, AA_SEND_WAIT_FAILED, 0);
+}
+
+// aa_send_photo_confirmed.
+static void confirmation(int v) {
+    static uint8_t plain[REQUESTS][WIDE];
+    size_t size[REQUESTS];
+    script s = accepting;
+    play(v, &s);
+    CHECK(!rx.confirms);
+    memcpy(size, rx.size, sizeof size);
+    memcpy(plain, space, sizeof plain);
+    s.confirm = YES;
+    for (int i = 0; i < 2; ++i) {
+        expect(v, i ? "confirmed, with model" : "confirmed", s,
+               AA_SEND_ACKNOWLEDGED, AA_SEND_AT_REPLY, AA_SEND_GO, 200);
+        CHECK(rx.confirms == 1);
+        for (int k = 0; k < REQUESTS; ++k) // as without asking
+            CHECK(rx.size[k] == size[k] && !memcmp(space[k], plain[k], size[k]));
+        s.to[DISCOVER] = (answer)SAY(found_model);
+    }
+
+    s.to[DISCOVER] = (answer)SAY(NO406);
+    expect(v, "discover refused, not asked", s,
+           AA_SEND_REFUSED, AA_SEND_AT_DISCOVER, AA_SEND_GO, 406);
+    CHECK(!rx.confirms);
+
+    static const struct { const char *what; int confirm, with; aa_send_stop stop; } no[] = {
+        {"user said no", NO, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"deadline passed while asking", NO, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT},
+        {"asking failed", NO, -1, AA_SEND_WAIT_FAILED},
+        {"yes after the deadline", YES_TOO_LATE, AA_SEND_TIMEOUT, AA_SEND_TIMEOUT},
+        {"yes, but cancelled elsewhere", YES_TOO_LATE, AA_SEND_CANCELLED, AA_SEND_CANCELLED},
+        {"closed while asking", YES_BUT_CLOSED, AA_SEND_TIMEOUT, AA_SEND_FAILED},
+        {"answered /Ask before it was sent", YES_BUT_EARLY_REPLY, AA_SEND_TIMEOUT, AA_SEND_FAILED}};
+    for (size_t i = 0; i < sizeof no / sizeof *no; ++i) {
+        s = accepting;
+        s.confirm = no[i].confirm;
+        s.with = no[i].with;
+        expect(v, no[i].what, s, AA_SEND_NOT_SENT, AA_SEND_AT_DISCOVER, no[i].stop, 200);
+        CHECK(rx.confirms == 1 && !rx.size[ASK] && !rx.size[UPLOAD]);
+    }
+
+    // Another verified connection to a peer with the same certificate.
+    link_ l = connect_pair(v, NARROW), m = connect_pair(v, NARROW);
+    s.confirm = YES_BUT_SWAPPED;
+    prepare_receiver(&s, l);
+    aa_send_request q = request_for(l);
+    rx.q = &q;
+    rx.other = m.client;
+    uint64_t other = written(m.client);
+    aa_send_result r = aa_send_photo_confirmed(&q, &work, test_confirm);
+    CHECK(r.outcome == AA_SEND_NOT_SENT && r.stage == AA_SEND_AT_DISCOVER);
+    CHECK(r.stop == AA_SEND_FAILED && r.tls_status == AA_TLS_DISCOVER_MISMATCH);
+    CHECK(rx.confirms == 1 && q.ssl == m.client);
+    CHECK(written(l.client) == rx.confirmed_at && written(m.client) == other);
+    finish(l);
+    finish(m);
+
+    // No way to ask is not a yes.
+    l = connect_pair(v, NARROW);
+    prepare_receiver(&s, l);
+    q = request_for(l);
+    other = written(l.client);
+    r = aa_send_photo_confirmed(&q, &work, NULL);
+    CHECK(r.outcome == AA_SEND_NOT_SENT && r.stop == AA_SEND_ARGUMENT && !r.stage);
+    r = aa_send_photo_confirmed(NULL, &work, test_confirm);
+    CHECK(r.outcome == AA_SEND_NOT_SENT && r.stop == AA_SEND_ARGUMENT && !r.stage);
+    CHECK(!rx.checks && !rx.confirms && written(l.client) == other);
+    finish(l);
+    puts("  connection swapped while asking, no confirm callback");
 }
 
 // Gives up at every single callback call in turn, until none is left to fail.
@@ -687,6 +794,7 @@ int main(int argc, char **argv) {
         save(argv[2], v, ASK, "ask");
         save(argv[2], v, UPLOAD, "upload");
         answers(v);
+        confirmation(v);
         sweep(v, 0);
         sweep(v, 1);
         refused_before_writing(v);

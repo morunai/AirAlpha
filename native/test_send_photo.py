@@ -6,6 +6,7 @@ An argument, plain or UBSan, runs only that build, so that both can run at once.
 """
 import ast
 import hashlib
+import os
 import plistlib
 import subprocess
 import sys
@@ -39,6 +40,7 @@ check_requests, check_large = (
     for j in (jpeg, large))
 tmp = Path(tempfile.mkdtemp(prefix="airalpha-send-photo.", dir=HERE.parent))
 print(tmp, flush=True)
+os.environ["TMPDIR"] = str(tmp)  # for the compiler
 photo = tmp / "photo.jpg"
 photo.write_bytes(jpeg)
 large_photo = tmp / "large.jpg"

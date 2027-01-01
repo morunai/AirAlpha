@@ -17,8 +17,9 @@
 //   aa_tls_client_free         for connections created by aa_tls_client_new
 //   close the borrowed socket in the caller
 //
-// The receiver is chosen by req->peer before the call. There is no stop between
-// /Discover and /Ask, and the receiver's name is not checked against anything.
+// The receiver is chosen by req->peer before the call. aa_send_photo does not stop
+// between /Discover and /Ask, and the receiver's name is not checked against anything.
+// Use aa_send_photo_confirmed to ask the user at that point.
 //
 // NO AUTOMATIC RETRY. Nothing is sent twice here, and no outcome permits the caller
 // to call again without asking the user. After AA_SEND_UNKNOWN the photo may already
@@ -139,4 +140,35 @@ typedef struct {
 // Only free it then. At AA_SEND_AT_START it may be unmarked, but free it too.
 // Clears this thread's OpenSSL error queue.
 aa_send_result aa_send_photo(const aa_send_request *req, aa_send_work *work);
+
+// UNTRUSTED. Whatever text the peer chose to send, see tls_discover.h: any peer can
+// call itself anything. Only for display, as a hint. Never compare it with anything to
+// decide about trust, and never show it as verified. Verified is only req->peer.
+typedef struct {
+    const char *name;  // UTF-8, not empty, control characters replaced
+    const char *model; // the same, but may be empty
+} aa_send_receiver_hint;
+
+// Asks the user whether to go on with the discovered receiver. Called with req->ctx, at
+// most once, after a complete /Discover reply and before anything of /Ask is written.
+// Returns an aa_send_stop like wait and check, and obeys the same rules: it may block,
+// but must itself end at the same absolute deadline or on cancel, and must not use
+// anything in the request or work. Return AA_SEND_GO only for an explicit yes. hint and
+// its texts are valid only until it returns.
+typedef int (*aa_send_confirm)(void *ctx, const aa_send_receiver_hint *hint);
+
+// As aa_send_photo, but asks confirm between /Discover and /Ask, which then go over the
+// same connection. confirm NULL is AA_SEND_ARGUMENT, never a send without asking.
+//
+// After AA_SEND_GO, check is called again, so a deadline that passed meanwhile counts.
+// Then the connection must still be the verified one that answered /Discover, and the
+// receiver must not have closed it or sent anything in the meantime, as far as the
+// transport already shows. Otherwise nothing of /Ask or the photo is written and the
+// outcome is AA_SEND_NOT_SENT at AA_SEND_AT_DISCOVER with http_status 200. stop has the
+// callback's reason, or AA_SEND_FAILED with tls_status AA_TLS_DISCOVER_MISMATCH if it
+// was the connection.
+//
+// This yes is the sender's. The receiver is still asked by /Ask.
+aa_send_result aa_send_photo_confirmed(const aa_send_request *req, aa_send_work *work,
+                                       aa_send_confirm confirm);
 #endif
