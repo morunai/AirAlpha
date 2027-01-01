@@ -1,6 +1,7 @@
 // Offline integration test of lwip_mdns.c with real lwIP, built plain and with UBSan by
 // test_lwip_mdns_stack.py. One valid local frame goes through lwIP's Ethernet, IPv6 and UDP
-// input. The netif exists only in memory: what lwIP sends is counted and discarded.
+// input, and the questions through its output. The netif exists only in memory: what lwIP
+// sends is counted and discarded.
 // port.c is not used. Its four platform functions are replaced here by a manual clock and
 // a fixed number sequence, so neither its OpenSSL random numbers nor its owner check is
 // tested. Malformed input is not tested here either, see test_lwip_mdns.c.
@@ -58,8 +59,24 @@ u32_t sys_now(void) { return clock_ms; }
 
 static uint64_t now(void *arg) { CHECK(arg == &clock_ms); ++calls; return clock_ms; }
 
-// The end of all output. Nothing but MLD may get here.
+static uint8_t asked[4][AA_MAX_QUERY];  // the latest round of questions
+static size_t asked_size[4];
+static unsigned questions;
+static void question(const uint8_t *b, size_t n) {
+    static const uint8_t to[] = {0x33, 0x33, 0, 0, 0, 0xfb}, ports[] = {0x14, 0xe9, 0x14, 0xe9};
+    size_t size = n - HEADERS;
+    CHECK(!memcmp(b, to, 6) && b[ETHERNET + 7] == 255 && !memcmp(b + ETHERNET + 24, FRAME + ETHERNET + 24, 16));
+    CHECK(!memcmp(b + ETHERNET + 8, netif_ip6_addr(&nif, 0)->addr, 16) && !memcmp(b + ETHERNET + 40, ports, 4));
+    CHECK(questions < 4 && size <= AA_MAX_QUERY);
+    memcpy(asked[questions], b + HEADERS, asked_size[questions] = size);
+    ++questions;
+}
+
+// The end of all output. Nothing but MLD and our questions may get here.
 static err_t discard(struct netif *n, struct pbuf *p) {
+    uint8_t any[HEADERS + AA_MAX_QUERY];
+    CHECK(p->tot_len <= sizeof any && pbuf_copy_partial(p, any, sizeof any, 0) == p->tot_len);
+    if (any[ETHERNET + 6] == 17) { question(any, p->tot_len); return ERR_OK; }
     uint8_t b[ETHERNET + 40 + 8 + 24];
     CHECK(n == &nif && p->tot_len == sizeof b && pbuf_copy_partial(p, b, sizeof b, 0) == sizeof b);
     CHECK(b[12] == 0x86 && b[13] == 0xdd && b[ETHERNET + 6] == 0 && b[ETHERNET + 40] == 58);
@@ -155,6 +172,65 @@ static void timers(void) {
     for (int i = 0; i < 20; ++i) { clock_ms += 100; sys_check_timeouts(); }
 }
 
+// Questions sent by one call, which must return want.
+static unsigned ask(int again, int want) {
+    questions = 0;
+    CHECK(aa_lwip_mdns_query(&rx, 1000, again) == want);
+    return questions;
+}
+static int is_question(unsigned i, const aa_peer *peer) { // NULL: browse
+    uint8_t q[AA_MAX_QUERY];
+    size_t n = peer ? aa_query_resolve(q, sizeof q, peer, 0) : aa_query_browse(q, sizeof q, 0);
+    return n && asked_size[i] == n && !memcmp(asked[i], q, n);
+}
+static void queries(uint32_t index) {
+    CHECK(aa_link_search_rejoin(&s, index, clock_ms, clock_ms + 60000) == AA_OK);
+    aa_lwip_mdns_stop(&rx);
+    CHECK(aa_lwip_mdns_query(&rx, 1000, 0) == AA_LWIP_MDNS_ARGUMENT);
+    start();
+    CHECK(aa_lwip_mdns_query(&rx, 0, 0) == AA_LWIP_MDNS_ARGUMENT);
+    // 1, 2, 4, 8 and 8 s apart, and nothing in between.
+    const uint32_t gaps[] = {1000, 2000, 4000, 8000, 8000};
+    CHECK(ask(0, AA_OK) == 1 && is_question(0, NULL));
+    for (size_t i = 0; i < sizeof gaps / sizeof *gaps; ++i) {
+        CHECK(rx.next_query == clock_ms + gaps[i] && !ask(0, AA_OK));
+        clock_ms += gaps[i] - 1;
+        CHECK(!ask(0, AA_OK));
+        ++clock_ms;
+        CHECK(ask(0, AA_OK) == 1);
+    }
+    // Starting over, at most once a second.
+    clock_ms += 300; CHECK(!ask(1, AA_OK) && !ask(1, AA_OK));
+    clock_ms += 699; CHECK(!ask(1, AA_OK));
+    clock_ms += 1; CHECK(ask(0, AA_OK) == 1 && rx.next_query == clock_ms + 1000);
+    clock_ms += 1000; CHECK(ask(0, AA_OK) == 1 && rx.next_query == clock_ms + 2000);
+    // What is incomplete is asked for, soon, and a direct peer is not.
+    s.peers.count = 3;
+    s.peers.peer[0] = (aa_peer){.instance = "\1a"};
+    s.peers.peer[1] = (aa_peer){.instance = "\1b", .host = "\1h", .port = 1};
+    s.peers.peer[2] = (aa_peer){.has_ipv6 = 1};
+    CHECK(!ask(0, AA_OK) && rx.next_query == clock_ms + 1000);
+    clock_ms += 1000;
+    CHECK(ask(0, AA_OK) == 3 && is_question(0, NULL) && is_question(1, &s.peers.peer[0]) && is_question(2, &s.peers.peer[1]));
+    // Never without the link, on another one, after the end or after stop.
+    clock_ms += 10000;
+    netif_set_link_down(&nif); CHECK(!ask(0, AA_LINK_DOWN)); netif_set_link_up(&nif);
+    netif_set_down(&nif); CHECK(!ask(0, AA_LINK_DOWN)); netif_set_up(&nif);
+    CHECK(aa_link_search_rejoin(&s, index, clock_ms, clock_ms + 20000) == AA_OK && !ask(1, AA_LINK_STALE));
+    aa_lwip_mdns_stop(&rx); start();
+    CHECK(ask(0, AA_OK) == 1); // a new search starts anew
+    clock_ms += 20000;
+    CHECK(!ask(0, AA_LINK_EXPIRED));
+    CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+    aa_lwip_mdns_stop(&rx); start();
+    CHECK(aa_link_search_down(&s, index) == AA_OK && !ask(0, AA_LINK_DOWN));
+    aa_lwip_mdns_stop(&rx);
+    CHECK(!ask(1, AA_LWIP_MDNS_ARGUMENT));
+    timers(); // the group's reports
+    CHECK(aa_link_search_up(&s, index, clock_ms, 1000000) == AA_OK);
+    start();
+}
+
 int main(void) {
     lwip_init();
     CHECK(!netif_list && !udp_pcbs);
@@ -196,6 +272,9 @@ int main(void) {
     CHECK(rx.link.generation == s.link.generation);
     received(sizeof FRAME, AA_OK); one_peer();
     puts("rejoin ok");
+    queries(index);
+    received(sizeof FRAME, AA_OK); one_peer();
+    puts("queries ok");
 
     // Stop: leaves, frees everything, and may be repeated.
     unsigned left = dones;
@@ -230,5 +309,5 @@ int main(void) {
     netif_remove(&nif);
     timers();
     CHECK(!netif_list && !udp_pcbs && filter_on == filter_off);
-    puts("PASS lwip_mdns in lwIP: membership callback discovery rejoin cleanup");
+    puts("PASS lwip_mdns in lwIP: membership callback discovery rejoin queries cleanup");
 }

@@ -57,6 +57,22 @@ int aa_link_search_down(aa_link_search *s, uint32_t scope_id);
 int aa_link_search_response(aa_link_search *s, aa_link from, uint64_t now,
                             const uint8_t *packet, size_t length);
 
+// The address of an AWDL peer, made from its MAC address as AWDL does.
+static inline void aa_link_address(uint8_t ipv6[16], const uint8_t mac[6]) {
+    for (int i = 0; i < 16; ++i) ipv6[i] = 0;
+    ipv6[0] = 0xfe; ipv6[1] = 0x80; ipv6[8] = mac[0] ^ 2; ipv6[9] = mac[1]; ipv6[10] = mac[2];
+    ipv6[11] = 0xff; ipv6[12] = 0xfe; ipv6[13] = mac[3]; ipv6[14] = mac[4]; ipv6[15] = mac[5];
+}
+
+// Adds a direct peer, see endpoint.h. Only for a MAC address that the AWDL node of this link
+// has reported as up and not as down since. from and now are as above. AA_OK, also if it is
+// there already, AA_FULL, or AA_LINK_*. Nothing is added then.
+int aa_link_search_direct(aa_link_search *s, aa_link from, uint64_t now, const uint8_t mac[6]);
+
+// Removes the direct peer, and if the peer was lost also every DNS-SD row with its address,
+// as nobody is there any more. Needs no time. Does nothing if from is not the current link.
+void aa_link_search_forget(aa_link_search *s, aa_link from, const uint8_t mac[6], int lost);
+
 // Call before every aa_endpoint_select, aa_endpoint_use, aa_connect_start and
 // aa_connect_step, and pass on both results, also after a failure: then the table is
 // empty and the link zero, which makes those calls fail. Only for AA_OK is there a

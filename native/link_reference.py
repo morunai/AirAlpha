@@ -16,7 +16,7 @@ MODULES = """tls_session tls_writer tls_photo tls_reply tls_offer tls_discover t
     playback discovery endpoint link_search mdns_input snapshot negotiation transfer photo_transfer
     upload_http upload_reply ble_wake""".split()
 # These need lwIP. lwip_port/build.py --modules compiles them together with it.
-LWIP_MODULES = "lwip_mdns lwip_stream lwip_connect lwip_send awdl_netif".split()
+LWIP_MODULES = "lwip_mdns lwip_stream lwip_connect lwip_send awdl_netif lwip_discover".split()
 # SONAME, and the name of the real file in glibc releases before 2.34.
 RUNTIME = [("libpthread.so.0", "libpthread-2.*.so"), ("libdl.so.2", "libdl-2.*.so"),
            ("libm.so.6", "libm-2.*.so"), ("libc.so.6", "libc-2.*.so")]

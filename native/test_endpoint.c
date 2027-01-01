@@ -235,6 +235,40 @@ static void test_select(void) {
     good(&e, &t, NOW, 'b');
 }
 
+// A direct peer, next to a DNS-SD row with the same address.
+static void test_direct(void) {
+    static const uint8_t ip[16] = {0xfe, 0x80, [8] = 2, [11] = 0xff, [12] = 0xfe, [15] = 9};
+    aa_peers t = table("a"), o;
+    aa_endpoint_address a;
+    aa_endpoint e, d;
+    memcpy(t.peer[0].ipv6, ip, 16);
+    t.peer[t.count] = (aa_peer){.has_ipv6 = 1};
+    memcpy(t.peer[t.count++].ipv6, ip, 16);
+    CHECK(!aa_endpoint_is_direct(&t.peer[0]) && aa_endpoint_is_direct(&t.peer[1]));
+    CHECK(!aa_endpoint_select(&e, &t, 1, LINK, NOW, END) && !aa_endpoint_select(&d, &t, 0, LINK, NOW, END));
+    // No packet reaches the row, not even one for the root name, which is its empty host.
+    static const uint8_t root[] = {0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 28, 0, 1, 0, 0, 0, 120,
+                                   0, 16, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    CHECK(aa_response(&t, root, sizeof root) == AA_OK && !memcmp(t.peer[1].ipv6, ip, 16));
+    uint8_t q[AA_MAX_QUERY];
+    CHECK(!aa_query_resolve(q, sizeof q, &t.peer[1], 0));
+    o = t;
+    CHECK(!aa_endpoint_use(&e, &t, LINK, NOW, &a) && aa_endpoint_is_direct(&e.peer));
+    CHECK(a.port == AA_ENDPOINT_DIRECT_PORT && a.scope_id == LINK.scope_id && !memcmp(a.ipv6, ip, 16));
+    // Each needs its own row: neither stands in for the other.
+    ptr(&t, 'a', 0);
+    CHECK(t.count == 1 && !aa_endpoint_use(&e, &t, LINK, NOW, &a));
+    bad(d, &t, LINK, NOW, &o, AA_ENDPOINT_GONE);
+    t = o; --t.count; bad(e, &t, LINK, NOW, &o, AA_ENDPOINT_GONE);
+    t = o; t.peer[1].ipv6[15] = 8; bad(e, &t, LINK, NOW, &o, AA_ENDPOINT_GONE);
+    t = o; t.peer[1].port = 1; bad(e, &t, LINK, NOW, &o, AA_ENDPOINT_GONE);
+    t = o; t.peer[2] = t.peer[1]; t.count = 3; bad(e, &t, LINK, NOW, &o, AA_ENDPOINT_AMBIGUOUS);
+    bad(e, &o, LINK, END, &o, AA_ENDPOINT_EXPIRED);
+    bad(e, &o, (aa_link){LINK.scope_id, LINK.generation + 1}, NOW, &o, AA_ENDPOINT_LINK);
+    t = o; t.peer[1].ipv6[0] = 0x20; refuse(&t, 1, LINK, NOW, END, AA_ENDPOINT_INCOMPLETE);
+    t = o; t.peer[1].has_ipv6 = 0; refuse(&t, 1, LINK, NOW, END, AA_ENDPOINT_ARGUMENT);
+}
+
 static void test_arguments(void) {
     aa_peers t = table("a"), big = t;
     aa_endpoint e = chosen(&t, 0), none = {0};
@@ -258,6 +292,6 @@ static void test_arguments(void) {
 
 int main(void) {
     test_shifts(); test_removed(); test_changed(); test_time();
-    test_link(); test_ambiguous(); test_select(); test_arguments();
-    puts("PASS endpoint: shifts removed changed time link ambiguous select arguments");
+    test_link(); test_ambiguous(); test_select(); test_direct(); test_arguments();
+    puts("PASS endpoint: shifts removed changed time link ambiguous select direct arguments");
 }

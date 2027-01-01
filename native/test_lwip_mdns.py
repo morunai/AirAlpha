@@ -39,12 +39,12 @@ ENV = {**os.environ, "TMPDIR": str(BUILD), "TMPPREFIX": str(BUILD / "zsh")}
 for name in ("CPATH", "C_INCLUDE_PATH", "SDKROOT"):
     ENV.pop(name, None)
 FLAGS = ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-# Everything lwip_mdns.o may use. In particular nothing of lwIP that sends.
+# Everything lwip_mdns.o may use. Of lwIP only udp_sendto sends.
 ALLOWED = set("""
-    aa_link_search_current aa_mdns_input_feed
-    udp_new udp_recv udp_bind udp_bind_netif udp_remove
+    aa_link_search_current aa_mdns_input_feed aa_query_browse aa_query_resolve
+    udp_new udp_recv udp_bind udp_bind_netif udp_remove udp_sendto
     mld6_joingroup_netif mld6_leavegroup_netif netif_get_by_index netif_get_ip6_addr_match
-    pbuf_get_contiguous pbuf_free ip_data ip6_addr_any memcpy memset
+    pbuf_get_contiguous pbuf_alloc pbuf_take pbuf_free ip_data ip6_addr_any memcpy memset
 """.split())
 
 def run(*args, timeout, **kw):

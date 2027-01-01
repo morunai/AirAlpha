@@ -223,8 +223,36 @@ static void test_exhausted(void) {
     CHECK(s.generation == UINT64_MAX && empty(&s));
 }
 
+static void test_direct(void) {
+    static const uint8_t mac[6] = {0, 0x11, 0x22, 0x33, 0x44, 0x55}, group[6] = {1}, other[6] = {2};
+    static const uint8_t ip[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 2, 0x11, 0x22, 0xff, 0xfe, 0x33, 0x44, 0x55};
+    aa_link_search s = {0};
+    CHECK(aa_link_search_direct(&s, (aa_link){0, 0}, NOW, mac) == AA_LINK_DOWN);
+    aa_link l = up(&s, IF, NOW, END), stale = {IF, l.generation - 1};
+    CHECK(feed(&s, l, NOW, 'a') == AA_OK);
+    CHECK(aa_link_search_direct(NULL, l, NOW, mac) == AA_LINK_ARGUMENT);
+    CHECK(aa_link_search_direct(&s, l, NOW, NULL) == AA_LINK_ARGUMENT);
+    CHECK(aa_link_search_direct(&s, l, NOW, group) == AA_LINK_ARGUMENT);
+    CHECK(aa_link_search_direct(&s, stale, NOW, mac) == AA_LINK_STALE && s.peers.count == 1);
+    for (int i = 0; i < 2; ++i) CHECK(aa_link_search_direct(&s, l, NOW, mac) == AA_OK && s.peers.count == 2);
+    CHECK(aa_endpoint_is_direct(&s.peers.peer[1]) && !memcmp(s.peers.peer[1].ipv6, ip, 16));
+    // DNS-SD for the same address. Losing the attempt keeps it, losing the peer does not.
+    CHECK(feed(&s, l, NOW, 'b') == AA_OK && feed(&s, l, NOW, 'c') == AA_OK);
+    memcpy(s.peers.peer[2].ipv6, ip, 16);
+    aa_link_search_forget(&s, stale, mac, 1);
+    aa_link_search_forget(&s, l, other, 1);
+    CHECK(s.peers.count == 4);
+    aa_link_search_forget(&s, l, mac, 0);
+    CHECK(s.peers.count == 3 && s.peers.peer[1].instance[1] == 'b');
+    aa_link_search_forget(&s, l, mac, 1);
+    CHECK(s.peers.count == 2 && s.peers.peer[0].instance[1] == 'a' && s.peers.peer[1].instance[1] == 'c');
+    for (char c = 'd'; s.peers.count < AA_MAX_PEERS; ++c) CHECK(feed(&s, l, NOW, c) == AA_OK);
+    CHECK(aa_link_search_direct(&s, l, NOW, mac) == AA_FULL && s.peers.count == AA_MAX_PEERS);
+    CHECK(aa_link_search_direct(&s, l, END, mac) == AA_LINK_EXPIRED && empty(&s));
+}
+
 int main(void) {
     test_flow(); test_reused_index(); test_rejoin(); test_stale();
-    test_expiry(); test_refused(); test_exhausted();
-    puts("PASS link search: flow reused-index rejoin stale expiry refused exhausted");
+    test_expiry(); test_refused(); test_exhausted(); test_direct();
+    puts("PASS link search: flow reused-index rejoin stale expiry refused exhausted direct");
 }

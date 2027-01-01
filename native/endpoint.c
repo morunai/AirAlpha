@@ -17,26 +17,33 @@ static size_t host_size(const uint8_t host[255]) {
     return n && n < 255 ? n + 1 : 0;
 }
 
-static int complete(const aa_peer *p) {
-    return p->port && p->has_ipv6 && p->ipv6[0] == 0xfe && (p->ipv6[1] & 0xc0) == 0x80 &&
-           host_size(p->host);
+static int same_address(const aa_peer *a, const aa_peer *b) {
+    for (size_t i = 0; i < 16; ++i) if (a->ipv6[i] != b->ipv6[i]) return 0;
+    return 1;
 }
 
-// want has a valid instance and host. Length bytes are below 'A', so comparing the
+static int complete(const aa_peer *p) {
+    return p->has_ipv6 && p->ipv6[0] == 0xfe && (p->ipv6[1] & 0xc0) == 0x80 &&
+           (aa_endpoint_is_direct(p) || (p->port && host_size(p->host)));
+}
+
+// want is direct, or has a valid instance and host. Length bytes are below 'A', so comparing the
 // length first keeps every read inside the other row.
 static int match(const aa_peers *peers, const aa_peer *want) {
     const aa_peer *found = NULL;
+    const int direct = aa_endpoint_is_direct(want);
     for (size_t i = 0; i < peers->count; ++i) {
         const aa_peer *p = &peers->peer[i];
-        if (!same(p->instance, want->instance, want->instance[0] + 1u)) continue;
+        if (direct ? !aa_endpoint_is_direct(p) || !same_address(p, want) :
+            !same(p->instance, want->instance, want->instance[0] + 1u)) continue;
         if (found) return AA_ENDPOINT_AMBIGUOUS;
         found = p;
     }
     if (!found) return AA_ENDPOINT_GONE;
+    if (direct) return AA_ENDPOINT_OK;
     if (!found->has_ipv6 || found->port != want->port ||
-        !same(found->host, want->host, host_size(want->host))) return AA_ENDPOINT_CHANGED;
-    for (size_t i = 0; i < 16; ++i)
-        if (found->ipv6[i] != want->ipv6[i]) return AA_ENDPOINT_CHANGED;
+        !same(found->host, want->host, host_size(want->host)) ||
+        !same_address(found, want)) return AA_ENDPOINT_CHANGED;
     return AA_ENDPOINT_OK;
 }
 
@@ -51,7 +58,8 @@ int aa_endpoint_select(aa_endpoint *e, const aa_peers *peers, size_t index,
     if (!peers || peers->count > AA_MAX_PEERS || index >= peers->count ||
         !link.scope_id || !link.generation) return fail(e, AA_ENDPOINT_ARGUMENT);
     const aa_peer *p = &peers->peer[index];
-    if (!p->instance[0] || p->instance[0] > 63) return fail(e, AA_ENDPOINT_ARGUMENT);
+    if ((!p->instance[0] && !aa_endpoint_is_direct(p)) || p->instance[0] > 63)
+        return fail(e, AA_ENDPOINT_ARGUMENT);
     if (now >= deadline) return fail(e, AA_ENDPOINT_EXPIRED);
     if (!complete(p)) return fail(e, AA_ENDPOINT_INCOMPLETE);
     int status = match(peers, p);
@@ -76,6 +84,6 @@ int aa_endpoint_use(aa_endpoint *e, const aa_peers *peers, aa_link link,
     e->seen = now;
     for (size_t i = 0; i < 16; ++i) out->ipv6[i] = e->peer.ipv6[i];
     out->scope_id = e->link.scope_id;
-    out->port = e->peer.port;
+    out->port = aa_endpoint_is_direct(&e->peer) ? AA_ENDPOINT_DIRECT_PORT : e->peer.port;
     return AA_ENDPOINT_OK;
 }

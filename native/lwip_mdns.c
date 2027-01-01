@@ -71,6 +71,8 @@ int aa_lwip_mdns_start(aa_lwip_mdns *rx, struct netif *netif, aa_link_search *s,
     rx->link = link;
     rx->now = now;
     rx->now_arg = now_arg;
+    rx->next_query = rx->last_query = rx->interval = 0;
+    rx->unresolved = 0;
     udp_recv(pcb, receive, rx);
     udp_bind_netif(pcb, netif);
     // Any address, as one pcb must get both multicast and unicast answers.
@@ -85,6 +87,51 @@ int aa_lwip_mdns_start(aa_lwip_mdns *rx, struct netif *netif, aa_link_search *s,
     }
     rx->pcb = pcb;
     return AA_OK;
+}
+
+static int send(aa_lwip_mdns *rx, const uint8_t *query, size_t size) {
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)size, PBUF_RAM);
+    if (!p) return AA_LWIP_MDNS_MEMORY;
+    ip_addr_t to = {0};
+    *ip_2_ip6(&to) = group(rx->netif);
+    err_t err = pbuf_take(p, query, (u16_t)size);
+    if (err == ERR_OK) err = udp_sendto(rx->pcb, p, &to, MDNS_PORT);
+    pbuf_free(p);
+    return err == ERR_OK ? AA_OK : AA_LWIP_MDNS_MEMORY;
+}
+
+int aa_lwip_mdns_query(aa_lwip_mdns *rx, uint64_t second, int again) {
+    if (!rx || !rx->pcb || !second) return AA_LWIP_MDNS_ARGUMENT;
+    const aa_peers *peers;
+    aa_link link;
+    uint64_t now = rx->now(rx->now_arg);
+    int status = aa_link_search_current(rx->search, now, &peers, &link);
+    if (status != AA_OK) return status;
+    if (link.scope_id != rx->link.scope_id || link.generation != rx->link.generation)
+        return AA_LINK_STALE;
+    if (netif_get_by_index((u8_t)link.scope_id) != rx->netif || !netif_is_up(rx->netif) ||
+        !netif_is_link_up(rx->netif)) return AA_LINK_DOWN;
+
+    uint8_t query[AA_MAX_QUERY];
+    size_t unresolved = 0;
+    for (size_t i = 0; i < peers->count; ++i)
+        unresolved += aa_query_resolve(query, sizeof query, &peers->peer[i], 0) != 0;
+    if (rx->interval && (again || unresolved > rx->unresolved)) {
+        rx->next_query = LWIP_MIN(rx->next_query, rx->last_query + second);
+        rx->interval = second;
+    }
+    rx->unresolved = unresolved;
+    if (now < rx->next_query) return AA_OK;
+    rx->interval = rx->interval ? rx->interval : second;
+    rx->last_query = now;
+    rx->next_query = now + rx->interval;
+    rx->interval = LWIP_MIN(2 * rx->interval, 8 * second);
+    status = send(rx, query, aa_query_browse(query, sizeof query, 0));
+    for (size_t i = 0; i < peers->count; ++i) {
+        size_t size = aa_query_resolve(query, sizeof query, &peers->peer[i], 0);
+        if (size && send(rx, query, size) != AA_OK) status = AA_LWIP_MDNS_MEMORY;
+    }
+    return status;
 }
 
 void aa_lwip_mdns_stop(aa_lwip_mdns *rx) {

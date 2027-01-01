@@ -19,6 +19,16 @@ typedef struct {
                          // whenever the interface goes down, rejoins or is replaced
 } aa_link;
 
+// A DIRECT PEER is not from DNS-SD: an AWDL peer that the node has heard on this link, at the
+// address made from its MAC address and AirDrop's usual port. Its row has no instance, host,
+// port or flags, which no DNS-SD row can look like, and no packet can change it. It does not
+// say that the peer is a receiver. Only aa_link_search_direct adds one. An endpoint for it
+// fails as GONE once the row is removed, because the peer was lost.
+enum { AA_ENDPOINT_DIRECT_PORT = 8770 };
+static inline int aa_endpoint_is_direct(const aa_peer *p) {
+    return !p->instance[0] && !p->host[0] && !p->port && p->has_ipv6;
+}
+
 enum {
     AA_ENDPOINT_OK = 0,
     AA_ENDPOINT_ARGUMENT = -1,  // bad argument, never selected, or the clock went back
@@ -30,7 +40,7 @@ enum {
     AA_ENDPOINT_AMBIGUOUS = -7  // several rows have this instance name
 };
 
-// Read only for callers. Holds no pointers, so the table may change or go away.
+// Read only for callers. aa_endpoint_is_direct(&e->peer) tells how it was found. Holds no pointers, so the table may change or go away.
 // Keep one object: a copy does not learn that the original has failed.
 typedef struct {
     aa_peer peer;
@@ -56,7 +66,8 @@ int aa_endpoint_select(aa_endpoint *e, const aa_peers *peers, size_t index,
                        aa_link link, uint64_t now, uint64_t deadline);
 
 // Call immediately before every connect, with the current table, link and time. Finds
-// the peer by instance name (ASCII case-insensitive, as in DNS), at any index. Fills
+// the peer by instance name (ASCII case-insensitive, as in DNS), or a direct one by its
+// address, at any index. Fills
 // *out only for AA_ENDPOINT_OK and zeroes it otherwise. Any failure is final for e, even
 // if the old record returns: the user has to select again.
 int aa_endpoint_use(aa_endpoint *e, const aa_peers *peers, aa_link link,

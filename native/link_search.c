@@ -48,14 +48,47 @@ int aa_link_search_down(aa_link_search *s, uint32_t scope_id) {
     return AA_OK;
 }
 
+static int same_link(const aa_link_search *s, aa_link from) {
+    return from.scope_id == s->link.scope_id && from.generation == s->link.generation;
+}
+
 int aa_link_search_response(aa_link_search *s, aa_link from, uint64_t now,
                             const uint8_t *packet, size_t length) {
     if (!s) return AA_LINK_ARGUMENT;
     int status = running(s, now);
     if (status) return status;
-    if (from.scope_id != s->link.scope_id || from.generation != s->link.generation)
-        return AA_LINK_STALE;
+    if (!same_link(s, from)) return AA_LINK_STALE;
     return aa_response(&s->peers, packet, length);
+}
+
+int aa_link_search_direct(aa_link_search *s, aa_link from, uint64_t now, const uint8_t mac[6]) {
+    if (!s || !mac || mac[0] & 1) return AA_LINK_ARGUMENT;
+    int status = running(s, now);
+    if (status) return status;
+    if (!same_link(s, from)) return AA_LINK_STALE;
+    aa_link_search_forget(s, from, mac, 0);
+    if (s->peers.count == AA_MAX_PEERS) return AA_FULL;
+    aa_peer *p = &s->peers.peer[s->peers.count++];
+    *p = (aa_peer){.has_ipv6 = 1};
+    aa_link_address(p->ipv6, mac);
+    return AA_OK;
+}
+
+void aa_link_search_forget(aa_link_search *s, aa_link from, const uint8_t mac[6], int lost) {
+    if (!s || !mac || !same_link(s, from)) return;
+    uint8_t ipv6[16];
+    size_t kept = 0;
+    aa_link_address(ipv6, mac);
+    for (size_t i = 0; i < s->peers.count; ++i) {
+        const aa_peer *p = &s->peers.peer[i];
+        size_t n = 0;
+        while (n < 16 && p->ipv6[n] == ipv6[n]) ++n;
+        if (p->has_ipv6 && n == 16 && (lost || aa_endpoint_is_direct(p))) continue;
+        if (kept != i) s->peers.peer[kept] = *p;
+        ++kept;
+    }
+    for (size_t i = kept; i < s->peers.count; ++i) s->peers.peer[i] = (aa_peer){0};
+    s->peers.count = kept;
 }
 
 int aa_link_search_current(aa_link_search *s, uint64_t now,
