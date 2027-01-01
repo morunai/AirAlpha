@@ -50,12 +50,12 @@ static link_ prepare(const identity *server, int version, const char *peer, cons
     link_ l = {0};
     BIO *near, *far;
     CHECK(BIO_new_bio_pair(&near, 0, &far, 0));
-    l.client = aa_tls_client_new_bio(near, peer, pem, strlen(pem));
+    l.client = aa_tls_client_new_bio(near, peer, pem, pem ? strlen(pem) : 0);
     CHECK(l.client);
     SSL_CTX *c = SSL_CTX_new(TLS_server_method());
     CHECK(c && SSL_CTX_set_min_proto_version(c, version) && SSL_CTX_set_max_proto_version(c, version));
     CHECK(SSL_CTX_use_certificate(c, server->cert) && SSL_CTX_use_PrivateKey(c, server->key));
-    SSL_CTX_set_verify(c, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, any);
+    SSL_CTX_set_verify(c, SSL_VERIFY_PEER | (pem ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), any);
     CHECK((l.server = SSL_new(c)));
     SSL_set_bio(l.server, far, far);
     SSL_set_accept_state(l.server);
@@ -134,7 +134,8 @@ int main(void) {
     CHECK(!aa_tls_identity_new(NULL) && !ERR_peek_error());
     identity phone = make("DNS:phone.test");
 
-    CHECK(refused(AA_TLS_ANYONE, NULL, 0) && refused(AA_TLS_ANYONE, own, 0));
+    CHECK(refused(AA_TLS_ANYONE, NULL, 1) && refused(AA_TLS_ANYONE, own, 0));
+    CHECK(refused("phone.test", NULL, 0));
     CHECK(refused(AA_TLS_ANYONE, phone.pem, strlen(phone.pem))); // anchors
     CHECK(refused(AA_TLS_ANYONE, own, n / 2) && refused(AA_TLS_ANYONE, own, n - 40));
     CHECK(refused("phone.test", own, n) && refused("*.test", phone.pem, strlen(phone.pem)));
@@ -145,6 +146,11 @@ int main(void) {
     puts("refused: anchors as identity, identity as anchors, truncated, extra, other key");
     for (int v = TLS1_2_VERSION; v <= TLS1_3_VERSION; ++v) {
         works(v, &phone, own);
+        link_ none = prepare(&phone, v, AA_TLS_ANYONE, NULL);
+        CHECK(shake(&none) == AA_TLS_CLIENT_READY && !SSL_get0_peer_certificate(none.server));
+        aa_session s;
+        CHECK(aa_tls_session(none.client, AA_TLS_ANYONE, HOST, &s) && s.auth == AA_AUTH_OPEN);
+        end(none);
         printf("TLS 1.%d: open session, client certificate, strict mode unchanged\n", v - 0x301);
     }
     drop(phone);

@@ -143,7 +143,7 @@ static SSL *configure(const char *peer, const char *pem, size_t pem_size) {
     SSL *ssl = NULL;
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) == 1 &&
         SSL_CTX_set_max_proto_version(ctx, 0) == 1 &&
-        (open ? set_identity(ctx, pem, pem_size)
+        (open ? (!pem && !pem_size) || set_identity(ctx, pem, pem_size)
               : add_anchors(SSL_CTX_get_cert_store(ctx), pem, pem_size)))
         ssl = SSL_new(ctx);
     SSL_CTX_free(ctx); // ssl holds its own reference

@@ -46,6 +46,9 @@ aa_send_result aa_endpoint_send(aa_endpoint_tls_connection *c, const aa_send_req
 // the return is taken over and released, whatever is returned, so keep no other use of it.
 typedef int (*aa_endpoint_send_connect)(void *ctx, aa_endpoint_tls_connection *c);
 
+// Use this one for stock receivers: owly's capture of an iPhone transfer has a separate
+// connection for /Discover, and it reports a Mac that ignored /Ask on the old one.
+//
 // Opt-in, for receivers that close or stop using the connection after /Discover. As
 // aa_endpoint_send, but by aa_send_photo_two_sessions: /Discover goes over *c, the user is
 // asked, and /Ask, /Upload and the reply go over the one connection from connect.

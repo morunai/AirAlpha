@@ -36,7 +36,8 @@ int aa_endpoint_tls_start(aa_endpoint_tls *t, aa_endpoint *e, const aa_peers *pe
                           const char *pem, size_t pem_size) {
     if (!t || t->status != AA_ENDPOINT_TLS_IDLE) return AA_ENDPOINT_ARGUMENT;
     *t = (aa_endpoint_tls){.fd = -1};
-    if (!trusted_peer || !trusted_peer[0] || !pem || !pem_size)
+    if (!trusted_peer || !trusted_peer[0] || !pem != !pem_size ||
+        (!pem && (trusted_peer[0] != '*' || trusted_peer[1])))
         return end(t, AA_ENDPOINT_ARGUMENT, 0);
     int status = aa_connect_start(&t->tcp, e, peers, link, now);
     if (status != AA_CONNECT_PENDING) return end(t, status, t->tcp.error);

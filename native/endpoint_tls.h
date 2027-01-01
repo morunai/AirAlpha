@@ -54,7 +54,8 @@ typedef struct {
     int fd;
 } aa_endpoint_tls_connection;
 
-// trusted_peer, pem and pem_size are as for aa_tls_client_new and all required. Both
+// trusted_peer, pem and pem_size are as for aa_tls_client_new and all required, except
+// that pem may be NULL with size 0 for AA_TLS_ANYONE. Both
 // must stay unchanged until the attempt ends. NULL or empty ones are
 // AA_ENDPOINT_ARGUMENT before any socket is opened, other bad ones AA_ENDPOINT_TLS_SETUP
 // once connected. The rest is as for aa_connect_start.

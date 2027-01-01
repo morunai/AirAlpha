@@ -110,14 +110,14 @@ def test_messages():
             "TransferType": {"files": {}},
             "Files": [{"FileName": "DSC01234.JPG", "FileType": "public.jpeg",
                        "FileBomPath": "./DSC01234.JPG", "FileIsDirectory": False,
-                       "ConvertMediaFormats": 0}]}
+                       "ShouldConvertMediaFormats": False}], "Items": []}
     for o, want in ((offer(), base),
                     (offer(icon=JP2, icon_size=len(JP2)),
                      {**base, "FileIcon": JP2})):
         body, raw = parse(ask(discovered(), o), "/Ask")
         assert body == want
         assert body["ConvertMediaFormats"] is False  # == cannot tell False from 0
-        assert type(body["Files"][0]["ConvertMediaFormats"]) is int
+        assert body["Files"][0]["ShouldConvertMediaFormats"] is False
         Path(tmp, "ask.plist").write_bytes(raw)
     # Declared JPEG size, at every integer width. Other fields are unchanged.
     for size in (1, 255, 256, 65535, 65536, 5000000, 2**32 - 1, 2**32, 2**33 - 1):

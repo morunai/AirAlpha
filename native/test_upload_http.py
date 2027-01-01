@@ -129,7 +129,7 @@ def test_request():
         assert line == "POST /Upload HTTP/1.1"
         assert headers == [
             ("Host", "[fe80::1]:8770"), ("User-Agent", "AirDrop/1.0"),
-            ("TotalBytes", str(len(body))), ("Content-Type", "application/x-dvzip"),
+            ("TotalBytes", str(size)), ("Content-Type", "application/x-dvzip"),
             ("SenderPseudonym", PSEUD.decode()), ("SenderPushToken", TOKEN.decode()),
             ("TransferID", UUID.decode()), ("Connection", "keep-alive"),
             ("Transfer-Encoding", "chunked")]

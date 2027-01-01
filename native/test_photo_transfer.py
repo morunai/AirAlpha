@@ -34,7 +34,7 @@ def check_requests(ask, upload):
         assert chunk[0] == 0x80 and int.from_bytes(chunk[1:4], "big") == size - 4
         archive += chunk[4:]
         total += size
-    assert not rest and int(fields[b"TotalBytes"]) == total
+    assert not rest and int(fields[b"TotalBytes"]) == SIZE
     at, found = 0, []
     while True:
         h = archive[at:at+76]
@@ -48,7 +48,7 @@ def check_requests(ask, upload):
         at += size
     assert found == [(b".", b""), (b"./DSC01234.JPG", JPEG)]
     assert total > SIZE
-    print(f"PASS FileSize {file['FileSize']} is the JPEG, TotalBytes {total} is the dvzip body")
+    print(f"PASS FileSize {file['FileSize']} and TotalBytes are the JPEG, the dvzip body has {total}")
 
 with tempfile.TemporaryDirectory() as tmp:
     flags = ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2"]

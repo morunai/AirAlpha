@@ -37,7 +37,7 @@ typedef enum {
 //
 // With peer AA_TLS_ANYONE, pem is instead what this sender shows to the receiver: the
 //   text of aa_tls_identity_new. No SNI is sent. Anchors are refused there, and an
-//   identity is refused for any other peer.
+//   identity is refused for any other peer. NULL and 0 show none, as owly does.
 //
 // Returns NULL on invalid arguments or lack of memory, and performs no TLS I/O.
 // Adds nothing to this thread's OpenSSL error queue and keeps what is there, but

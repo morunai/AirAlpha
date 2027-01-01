@@ -311,14 +311,14 @@ size_t aa_ask(aa_negotiation *n, const aa_session *s, const aa_offer *o,
 
     writer w;
     begin(&w, out + HEAD_ROOM, cap - HEAD_ROOM);
-    uint8_t k[9], v[9];
+    uint8_t k[10], v[10];
     size_t count = 0;
 #define PAIR(key, value) (k[count] = text(&w, key), v[count] = (value), ++count)
     PAIR("FileName", text(&w, o->basename));
     PAIR("FileType", text(&w, "public.jpeg"));
     PAIR("FileBomPath", text(&w, path));
     PAIR("FileIsDirectory", no(&w));
-    PAIR("ConvertMediaFormats", integer(&w, 0));
+    PAIR("ShouldConvertMediaFormats", no(&w));
     if (o->file_size) PAIR("FileSize", integer(&w, o->file_size));
     uint8_t file = dict(&w, k, v, count);
     uint8_t files = object(&w, 10, 1);
@@ -338,6 +338,7 @@ size_t aa_ask(aa_negotiation *n, const aa_session *s, const aa_offer *o,
     PAIR("TransferID", transfer);
     PAIR("TransferType", type);
     PAIR("Files", files);
+    PAIR("Items", object(&w, 10, 0));
     if (o->icon) PAIR("FileIcon", data(&w, o->icon, o->icon_size));
 #undef PAIR
     strcpy(n->basename, o->basename); // at most 61 characters, checked above

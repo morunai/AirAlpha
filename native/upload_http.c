@@ -116,7 +116,7 @@ static int post(aa_negotiation *n, const aa_session *session, const aa_snapshot 
     add(&h, "POST /Upload HTTP/1.1\r\nHost: ");
     add(&h, session->host);
     add(&h, "\r\nUser-Agent: AirDrop/1.0\r\nTotalBytes: ");
-    add_number(&h, total, 10);
+    add_number(&h, snapshot->bytes, 10);
     add(&h, "\r\nContent-Type: application/x-dvzip");
     if (ids->pseudonym) {
         add(&h, "\r\nSenderPseudonym: ");
