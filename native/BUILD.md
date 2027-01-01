@@ -32,10 +32,29 @@ After a failed run, ignore any library left by an earlier successful one.
 
 ## Reference shared library
 
-`link_reference.py` is opt-in and separate from `make`. It links the 22 objects
+`link_reference.py` is opt-in and not part of plain `make`. It links the 23 objects
 from `make tls-aarch64` with static OpenSSL into a generic AArch64 glibc shared
 library. This shows that the link closes against an older glibc. It needs
-Python 3.9 or later and takes only existing files:
+Python 3.9 or later and takes only existing files.
+
+One command compiles everything and then links it. Every input is explicit, and
+`BUILD` must be a new directory. `TLS_OPENSSL_LIB` must hold only the static libraries:
+
+```sh
+make -C native shared-aarch64 BUILD=/abs/new-directory \
+    TLS_SYSROOT=/abs/sysroot \
+    TLS_OPENSSL_INCLUDE=/abs/openssl/include \
+    TLS_OPENSSL_LIB=/abs/openssl/lib \
+    LINK_LLD=/abs/rust-lld \
+    LINK_GLIBC_RUNTIME=/abs/glibc/lib \
+    LINK_GLIBC_DEV=/abs/glibc/usr/lib \
+    LINK_GCC_LIB=/abs/gcc/lib \
+    LINK_MAX_GLIBC=2.24
+```
+
+The result is `BUILD/shared-aarch64/libairalpha-reference.so`, and its SHA-256 is
+printed. The same inputs and tools should give the same bytes in any directory. To link
+objects that exist already, run the script directly:
 
 ```sh
 python3 native/link_reference.py \
@@ -51,7 +70,7 @@ python3 native/link_reference.py \
 
 | Input | Must contain |
 | --- | --- |
-| `--objects` | The 22 `.o` files, built with headers from the same OpenSSL release |
+| `--objects` | Exactly the 23 `.o` files, built with headers from the same OpenSSL release |
 | `--openssl-lib` | `libssl.a` and `libcrypto.a`, position-independent |
 | `--glibc-runtime` | `libc`, `libpthread`, `libdl`, `libm` and the loader, named `libc.so.6` or `libc-2.N.so` and so on |
 | `--glibc-dev` | `crti.o`, `crtn.o`, `libc_nonshared.a`, and `libpthread_nonshared.a` if the release has it |

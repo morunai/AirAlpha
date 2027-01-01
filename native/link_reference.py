@@ -4,6 +4,7 @@ Links existing files into one generic Linux shared library and inspects it.
 Nothing is compiled, loaded or run, and there is no camera entry point.
 """
 import argparse
+import hashlib
 import struct
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 MODULES = """tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client send_photo
     verified_source endpoint_connect endpoint_tls endpoint_send upload playback discovery endpoint
-    snapshot negotiation transfer photo_transfer upload_http upload_reply""".split()
+    link_search snapshot negotiation transfer photo_transfer upload_http upload_reply""".split()
 # SONAME, and the name of the real file in glibc releases before 2.34.
 RUNTIME = [("libpthread.so.0", "libpthread-2.*.so"), ("libdl.so.2", "libdl-2.*.so"),
            ("libm.so.6", "libm-2.*.so"), ("libc.so.6", "libc-2.*.so")]
@@ -120,7 +121,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for option, text in [
             ("lld", "rust-lld executable, or another generic lld"),
-            ("objects", "directory with the 22 objects from make tls-aarch64"),
+            ("objects", "directory with the 23 objects from make tls-aarch64"),
             ("openssl-lib", "directory with libssl.a and libcrypto.a"),
             ("glibc-runtime", "directory with libc.so.6 and the other glibc shared libraries"),
             ("glibc-dev", "directory with crti.o, crtn.o and libc_nonshared.a"),
@@ -151,6 +152,10 @@ def main():
     begin, end, libgcc = (find(args.gcc_lib, n) for n in ("crtbeginS.o", "crtendS.o", "libgcc.a"))
     if missing:
         sys.exit("error: missing input files:\n  " + "\n  ".join(missing))
+    # A module that only the Makefile knows must not be left out silently.
+    extra = {p.stem for p in args.objects.glob("*.o")} - set(MODULES)
+    if extra:
+        sys.exit(f"error: objects not in MODULES: {sorted(extra)}")
     # Only some older releases have this one. --no-undefined reports it if needed.
     pthread = [p.absolute() for p in [args.glibc_dev / "libpthread_nonshared.a"] if p.is_file()]
     expected = set().union(*(defined(Elf(o), 2) for o in objects))
@@ -172,6 +177,7 @@ def main():
     if problems:
         sys.exit("error: " + "\nerror: ".join(problems))
     unchecked.rename(out / NAME)
+    print("sha256:", hashlib.sha256((out / NAME).read_bytes()).hexdigest())
     print("linked, not loaded or run:", out / NAME)
 
 
