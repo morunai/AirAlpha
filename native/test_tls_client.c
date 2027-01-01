@@ -1,12 +1,14 @@
 // aa_tls_client against an OpenSSL server over in-memory BIO pairs, with keys and
-// certificates made in memory for each run. No sockets or files.
-// Includes the source to reach configure(), so that the library itself needs no
-// way to attach another transport. The socket path of aa_tls_client_new is not run.
+// certificates made in memory for each run. No files, and no sockets but one local
+// socketpair, for the setup in aa_tls_client_new. Handshakes do not run on a socket.
+// Includes the source to reach configure() and to fail allocations in it.
 // Run by test_tls_client.py.
 #include "tls_client.c"
+#include <errno.h>
 #include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #x); ERR_print_errors_fp(stderr); exit(1); } } while (0)
@@ -18,6 +20,25 @@ typedef struct { SSL *client, *server; BIO *far; } link_;
 
 static identity ca, other_ca, good;
 static char *ca_pem, *other_pem;
+
+// Allocations until one fails, and with lasting all after it. Negative: none fails.
+static long countdown = -1;
+static int lasting;
+static int fails(void) {
+    if (countdown < 0) return 0;
+    if (countdown) { --countdown; return 0; }
+    if (!lasting) countdown = -1;
+    return 1;
+}
+static void *allocate(size_t n, const char *file, int line) {
+    (void)file; (void)line;
+    return fails() ? NULL : malloc(n);
+}
+static void *reallocate(void *p, size_t n, const char *file, int line) {
+    (void)file; (void)line;
+    return fails() ? NULL : realloc(p, n);
+}
+static void release(void *p, const char *file, int line) { (void)file; (void)line; free(p); }
 
 static void extension(X509 *c, X509 *issuer, int nid, const char *value) {
     X509V3_CTX v;
@@ -251,8 +272,55 @@ static void arguments(void) {
     puts("refused: invalid descriptors, NULL");
 }
 
+// aa_tls_client_new with no failure, then with each of its allocations failing, alone and
+// with all that follow.
+static void memory(void) {
+    const long many = 1000000;
+    size_t n = strlen(ca_pem);
+    int fds[2];
+    char byte;
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    CHECK(!aa_tls_client_new(fds[0], PEER, ca_pem, n)); // blocking
+    for (int i = 0; i < 2; ++i) CHECK(!fcntl(fds[i], F_SETFL, O_NONBLOCK));
+    countdown = many;
+    SSL *ssl = aa_tls_client_new(fds[0], PEER, ca_pem, n);
+    long total = many - countdown, failures = 0;
+    countdown = -1;
+    CHECK(ssl && SSL_get_fd(ssl) == fds[0] && total > 0 && total < many);
+    aa_tls_client_free(ssl);
+    for (long i = 0; i < 2 * total; ++i) {
+        long at = i % total;
+        lasting = i >= total;
+        ERR_raise(ERR_LIB_USER, 1); // an earlier error of the caller
+        unsigned long mine = ERR_peek_error();
+        countdown = at;
+        ssl = aa_tls_client_new(fds[0], PEER, ca_pem, n);
+        CHECK(countdown == (lasting ? 0 : -1));
+        countdown = -1;
+        // OpenSSL may empty the queue itself when memory stays short. Nothing is added.
+        unsigned long left = ERR_get_error();
+        CHECK((left == mine || (lasting && !left)) && !ERR_peek_error());
+        if (ssl) { // OpenSSL could do without the memory
+            const char *name = X509_VERIFY_PARAM_get0_host(SSL_get0_param(ssl), 0);
+            CHECK(SSL_get_verify_mode(ssl) == SSL_VERIFY_PEER && name && !strcmp(name, PEER));
+            CHECK(SSL_get_fd(ssl) == fds[0]);
+        } else {
+            ++failures;
+        }
+        aa_tls_client_free(ssl);
+    }
+    lasting = 0;
+    CHECK(failures);
+    // Nothing was sent, and the descriptor is still open.
+    CHECK(read(fds[1], &byte, 1) == -1 && errno == EAGAIN);
+    CHECK(write(fds[0], "x", 1) == 1 && read(fds[1], &byte, 1) == 1 && byte == 'x');
+    CHECK(!close(fds[0]) && !close(fds[1]));
+    printf("memory: %ld allocations failed in turn, alone and lasting, %ld calls returned NULL\n", total, failures);
+}
+
 int main(void) {
     const long hour = 3600;
+    CHECK(CRYPTO_set_mem_functions(allocate, reallocate, release));
     // Ignore any openssl.cnf on the host.
     CHECK(OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL));
     puts(OpenSSL_version(OPENSSL_VERSION));
@@ -272,6 +340,7 @@ int main(void) {
     snprintf(both, sizeof both, "\n%s\r\n%s ", unrelated_pem, ca_pem);
 
     arguments();
+    memory();
     for (int v = TLS1_2_VERSION; v <= TLS1_3_VERSION; ++v) {
         puts(v == TLS1_3_VERSION ? "TLS 1.3" : "TLS 1.2");
         accepts(v, PEER, ca_pem, 0);

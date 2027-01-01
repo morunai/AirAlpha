@@ -36,6 +36,8 @@ typedef enum {
 //   only anchors, system and OpenSSL default stores are never read. Not kept.
 //
 // Returns NULL on invalid arguments or lack of memory, and performs no TLS I/O.
+// Adds nothing to this thread's OpenSSL error queue and keeps what is there, but
+// OpenSSL itself may empty the queue when memory runs out.
 // Disables openssl.cnf for this OpenSSL copy, unless it was loaded before.
 SSL *aa_tls_client_new(int fd, const char *peer, const char *pem, size_t pem_size);
 

@@ -85,11 +85,14 @@ static SSL *configure(const char *peer, const char *pem, size_t pem_size) {
         add_anchors(SSL_CTX_get_cert_store(ctx), pem, pem_size))
         ssl = SSL_new(ctx);
     SSL_CTX_free(ctx); // ssl holds its own reference
-    if (ssl && !set_peer(ssl, peer)) {
+    if (!ssl) return NULL;
+    // SSL_set_connect_state cannot report a failure, and an SSL it left incomplete must
+    // not get a BIO. SSL_clear sets up the same state again and does report it.
+    SSL_set_connect_state(ssl);
+    if (SSL_clear(ssl) != 1 || !set_peer(ssl, peer)) {
         SSL_free(ssl);
-        ssl = NULL;
+        return NULL;
     }
-    if (ssl) SSL_set_connect_state(ssl);
     return ssl;
 }
 

@@ -27,15 +27,22 @@ static char *ca_pem, *other_pem, *unrelated_pem;
 static int freed;     // near BIOs destroyed
 static int transfers; // reads and writes on near BIOs
 
-// Fails the allocation that brings countdown to 0. Negative: never.
+// Allocations until one fails, and with lasting all after it. Negative: none fails.
 static long countdown = -1;
+static int lasting;
+static int fails(void) {
+    if (countdown < 0) return 0;
+    if (countdown) { --countdown; return 0; }
+    if (!lasting) countdown = -1;
+    return 1;
+}
 static void *allocate(size_t n, const char *file, int line) {
     (void)file; (void)line;
-    return countdown >= 0 && !countdown-- ? NULL : malloc(n);
+    return fails() ? NULL : malloc(n);
 }
 static void *reallocate(void *p, size_t n, const char *file, int line) {
     (void)file; (void)line;
-    return countdown >= 0 && !countdown-- ? NULL : realloc(p, n);
+    return fails() ? NULL : realloc(p, n);
 }
 static void release(void *p, const char *file, int line) { (void)file; (void)line; free(p); }
 
@@ -265,36 +272,41 @@ static void ownership(void) {
     CHECK(freed == 1);
     BIO_free(far);
 
-    // Each allocation in the call fails once, except in SSL_set_connect_state, the last
-    // one of configure(). It returns void, and after a failure inside it OpenSSL 3.6
-    // crashes in SSL_set_bio. aa_tls_client_new has the same limit.
+    // Each allocation in the call fails, alone and with all that follow, also those in
+    // SSL_set_connect_state, which returns void.
     const long many = 1000000;
     pair(&near, &far, 0);
     countdown = many;
     ssl = aa_tls_client_new_bio(near, PEER, ca_pem, n);
     long total = many - countdown;
-    countdown = many;
-    SSL_set_connect_state(ssl);
-    total -= many - countdown;
     countdown = -1;
     CHECK(ssl && total > 0 && total < many);
     aa_tls_client_free(ssl);
     CHECK(BIO_free(near) && freed == 1);
     BIO_free(far);
 
-    // Where OpenSSL can do without the memory, the connection must still verify.
+    // Where OpenSSL can do without the memory, the connection must still verify and start.
     long failures = 0;
-    for (long at = 0; at < total; ++at) {
+    for (long i = 0; i < 2 * total; ++i) {
+        long at = i % total;
+        lasting = i >= total;
         pair(&near, &far, 0);
+        ERR_raise(ERR_LIB_USER, 1);
+        unsigned long mine = ERR_peek_error();
         countdown = at;
         ssl = aa_tls_client_new_bio(near, PEER, ca_pem, n);
-        CHECK(countdown < 0);
+        CHECK(countdown == (lasting ? 0 : -1));
         countdown = -1;
+        // OpenSSL may empty the queue itself when memory stays short. Nothing is added.
+        unsigned long left = ERR_get_error();
+        CHECK((left == mine || (lasting && !left)) && !ERR_peek_error());
         CHECK(!freed && !transfers);
         if (ssl) {
             const char *name = X509_VERIFY_PARAM_get0_host(SSL_get0_param(ssl), 0);
             CHECK(SSL_get_verify_mode(ssl) == SSL_VERIFY_PEER && name && !strcmp(name, PEER));
             CHECK(SSL_get_rbio(ssl) == near && SSL_get_wbio(ssl) == near);
+            CHECK(aa_tls_client_handshake(ssl) == AA_TLS_CLIENT_WANT_READ);
+            CHECK(BIO_ctrl_pending(far));
         } else {
             ++failures;
         }
@@ -303,8 +315,9 @@ static void ownership(void) {
         BIO_free(far);
         ERR_clear_error();
     }
+    lasting = 0;
     CHECK(failures);
-    printf("consumed: %ld allocations failed in turn, %ld calls returned NULL\n", total, failures);
+    printf("consumed: %ld allocations failed in turn, alone and lasting, %ld calls returned NULL\n", total, failures);
 }
 
 int main(void) {
