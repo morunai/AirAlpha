@@ -40,18 +40,22 @@ The first line needs that Rust target (`rustup target add`). The result links ag
 - **Turns.** Take few frames at a time and handle received ones in between, or the ACKs of
   the phone come late.
 
+- **Pauses.** After a pause give all received frames first, see `../awdl_netif.h`. Frames that
+  are still too late are counted in `aa_awdl_status.late`, and cost only themselves.
+
 ## Loss
 
-Simulated MB/s of `/Upload` at 12 Mbit/s for a 3 MB photo, mean of five runs, with the phone
-there in 15 or 8 of 16 slots. Each frame is lost by itself, in both directions. Real losses
-come in bursts, which are worse for the retries of a radio than this shows.
+Simulated MB/s of `/Upload` at 12 Mbit/s for a 3 MB photo by `test_awdl_send.py`, one run each,
+with the phone there in 15 or 8 of 16 slots. Each frame is lost by itself, in both directions.
 
 | Lost frames | 0 % | 1 % | 2 % | 3 % | 5 % | 10 % |
 | --- | --- | --- | --- | --- | --- | --- |
-| `shared` 0, 15 slots | 1.05 | 1.02 | 0.99 | 0.88 | 0.63 | 0.24 |
-| `shared` 0, 8 slots | 0.55 | 0.54 | 0.53 | 0.45 | 0.37 | 0.13 |
-| `shared` 2, 15 slots | 1.05 | 1.04 | 1.04 | 1.02 | 1.02 | 0.95 |
-| `shared` 2, 8 slots | 0.55 | 0.55 | 0.53 | 0.52 | 0.52 | 0.49 |
+| `shared` 0, 15 slots | 1.07 | 1.04 | 0.95 | 0.85 | 0.59 | 0.21 |
+| `shared` 0, 8 slots | 0.57 | 0.55 | 0.54 | 0.45 | 0.31 | 0.11 |
+| `shared` 2, 15 slots | 1.07 | 1.05 | 1.03 | 1.04 | 1.02 | 0.95 |
+| `shared` 2, 8 slots | 0.57 | 0.57 | 0.55 | 0.56 | 0.55 | 0.53 |
 
-The first two rows need the timers of `lwip_port/lwipopts.h` and the repeats of
-`lwip_stream.h`. With lwIP's defaults they were 0.23 and 0.15 at 2 %.
+Real losses come in bursts. In another simulation, with 90 % lost for 50 ms about once a second,
+`shared` 2 gave 0.94 and 0.55. This needs the timers of `lwip_port/lwipopts.h`, the repeats of
+`lwip_stream.h` and `aa_awdl_netif_present`, so that time without the phone is not taken for a
+loss: without loss under 1 % of the data is then sent twice. None of it was measured with a phone.

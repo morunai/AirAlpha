@@ -15,9 +15,9 @@
 // next aa_awdl_take_frame or destroy, and likewise for aa_awdl_take_event.
 //
 // CLOCK. Every time is in microseconds of one monotonic clock, from 0 to 2^62. Time may not
-// go back, except that a received frame may be up to 100 ms older than the latest call. A
-// gap of more than an hour is refused too. After AA_AWDL_CLOCK destroy the node, as after
-// any loss of the link.
+// go back, except for received frames: one more than 100 ms older than the latest call is
+// dropped and counted as late, which is not an error. A gap of more than an hour is refused.
+// After AA_AWDL_CLOCK destroy the node, as after any loss of the link.
 //
 // ABORTS THE PROCESS if memory runs out or Rust finds a bug (panic). It never unwinds into C.
 //
@@ -70,6 +70,7 @@ typedef struct {
     uint8_t mac[6];       // the peer, or the source of the packet
     const uint8_t *data;  // IPv6 packet, or the name of a new peer: UTF-8 without a 0 at
     size_t length;        // the end, possibly empty
+    int8_t rssi;          // dBm, only of a new peer, else AA_AWDL_NO_RSSI
 } aa_awdl_event;
 
 typedef struct {
@@ -79,7 +80,23 @@ typedef struct {
     uint32_t peers;        // usable ones
     uint64_t sent, received, malformed; // frames
     uint64_t dropped;      // packets and frames that were never sent
+    uint64_t late;         // received frames that were too old, see CLOCK
+    uint64_t echoes;       // sent by aa_awdl_keep_awake
+    int64_t offset;        // microseconds by which the master's schedule was ahead of ours
+                           // when it was last heard, corrected then. 0 if we are the master
 } aa_awdl_status;
+
+// For logs: what one peer has said about itself. Anyone can say anything.
+typedef struct {
+    uint8_t mac[6];
+    uint8_t usable;        // it has come up
+    uint8_t device_class;  // as announced: 1 macOS, 2 iOS, 8 tvOS, 0 none yet
+    int8_t rssi;           // dBm of its last action frame, or AA_AWDL_NO_RSSI
+    uint8_t slots;         // of 16, in which it is on our channel
+    uint8_t channels[16];  // where it is in each slot, 0 for nowhere
+    uint64_t silent;       // microseconds since it was last heard
+    int64_t offset;        // as in aa_awdl_status
+} aa_awdl_peer;
 
 // NULL for a bad argument.
 aa_awdl *aa_awdl_create(const aa_awdl_config *config, uint64_t now);
@@ -94,6 +111,15 @@ int aa_awdl_tick(aa_awdl *a, uint64_t now);
 int aa_awdl_send(aa_awdl *a, const uint8_t to[6], const uint8_t *packet, size_t length,
                  uint64_t now);
 
+// Sends the peer a small echo request every 20 ms while it is on the channel and nothing else
+// goes to it, as an iPhone without data soon spends less time there. For ms milliseconds, so
+// call it again to go on, and with 0 to stop. For one peer at a time, the last one named. Ends
+// by itself once the peer is lost. The answers are not reported. AA_AWDL_NO_PEER if not usable.
+int aa_awdl_keep_awake(aa_awdl *a, const uint8_t mac[6], uint64_t now, uint32_t ms);
+// Of the ms milliseconds before now, how many the peer was on our channel, by the schedule it
+// last announced. ms if it is not known.
+uint32_t aa_awdl_present(const aa_awdl *a, const uint8_t mac[6], uint64_t now, uint32_t ms);
+
 // 1 and *frame, or 0 if none may go now. Give the real time: what is too late is dropped,
 // and data waits for the next slot of its receiver.
 int aa_awdl_take_frame(aa_awdl *a, uint64_t now, aa_awdl_frame *frame);
@@ -104,4 +130,7 @@ int aa_awdl_take_event(aa_awdl *a, aa_awdl_event *event);
 // slot, do not count.
 uint64_t aa_awdl_deadline(const aa_awdl *a);
 void aa_awdl_get_status(const aa_awdl *a, uint64_t now, aa_awdl_status *status);
+// 1 and *peer, or 0 past the end, also for peers that are not usable yet. In the order of
+// their addresses.
+int aa_awdl_get_peer(const aa_awdl *a, size_t index, uint64_t now, aa_awdl_peer *peer);
 #endif

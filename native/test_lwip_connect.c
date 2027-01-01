@@ -20,6 +20,7 @@ typedef struct {
 
 static uint64_t test_now(void *ctx) {
     attempt *a = ctx;
+    now_ms += creep;
     if (++a->nows == a->cancel_in_now) a->cancel_result = aa_lwip_connect_cancel(&a->c);
     return now_ms;
 }
@@ -487,6 +488,21 @@ static void case_arguments(void) {
     gone(&a, AA_ENDPOINT_ARGUMENT, 0);
 }
 
+// A clock that advances each time it is read, as a real one does.
+static void case_ticking(void) {
+    for (creep = 1; creep < 6; ++creep) for (int late = 0; late < 2; ++late) {
+        attempt a;
+        prepare(&a, late ? 900 : 60000);
+        drop_in = late;
+        CHECK(start(&a) == PENDING);
+        int status = step_all(&a);
+        CHECK(status == (late ? AA_ENDPOINT_EXPIRED : CONNECTED));
+        if (late) gone(&a, status, 0);
+        else end(&a.b, AA_LWIP_STREAM_CLOSED);
+    }
+    creep = drop_in = 0;
+}
+
 // The peer ends the connection before the caller has learned of it.
 static void case_reset_early(void) {
     attempt a;
@@ -501,7 +517,7 @@ static const struct { const char *name; void (*run)(void); } connect_cases[] = {
     {"success", case_success}, {"refused", case_refused}, {"syn-loss", case_syn_loss},
     {"deadline", case_deadline}, {"cancel", case_cancel}, {"selection", case_selection},
     {"link-loss", connect_link_loss}, {"memory", case_memory}, {"arguments", case_arguments},
-    {"reset-early", case_reset_early}};
+    {"reset-early", case_reset_early}, {"ticking", case_ticking}};
 
 // As the main of test_lwip_stream.c.
 int main(int argc, char **argv) {

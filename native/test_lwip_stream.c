@@ -36,10 +36,12 @@ enum { PORT = 8770, FRAME = 1514, QUEUE = 512 };
 
 static int is_peer;
 static uint32_t now_ms = 1000;
+static uint32_t creep; // by so much the clock advances each time it is read
 
 // port.c calls this one. OpenSSL is a separate library and keeps the real clock.
 int clock_gettime(clockid_t id, struct timespec *t) {
     (void)id;
+    now_ms += creep;
     t->tv_sec = now_ms / 1000;
     t->tv_nsec = (long)(now_ms % 1000) * 1000000;
     return 0;
@@ -81,6 +83,33 @@ static int data_out;               // bytes of data in them
 static int other_out;              // TCP frames sent on the wrong interface
 static void (*during_output)(void);
 
+// Every byte of the client's connection as it was first sent, by sequence number. No byte may
+// ever change, and nothing may follow the FIN.
+static struct { uint32_t start, end, fin; int ended; uint8_t byte[1 << 20]; } tape;
+static uint32_t read32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static void record_frame(const frame *f) {
+    const uint8_t *tcp = f->data + 54;
+    uint32_t seq = read32(tcp + 4), size = f->size - 54u - (tcp[12] >> 4) * 4u;
+    if (tcp[13] & TCP_RST) return;
+    if (tcp[13] & TCP_SYN) { tape.start = tape.end = seq + 1; tape.ended = 0; return; }
+    for (uint32_t i = 0; i < size; ++i, ++seq) {
+        uint8_t byte = f->data[f->size - size + i], *kept = &tape.byte[seq % sizeof tape.byte];
+        CHECK(!tape.ended || TCP_SEQ_LT(seq, tape.fin));
+        if (TCP_SEQ_LT(seq, tape.end)) {
+            if (tape.end - seq <= sizeof tape.byte) CHECK(*kept == byte);
+        } else {
+            CHECK(seq == tape.end++);
+            *kept = byte;
+        }
+    }
+    if (!(tcp[13] & TCP_FIN)) return;
+    CHECK(seq == tape.end && (!tape.ended || tape.fin == seq));
+    tape.ended = 1;
+    tape.fin = seq;
+}
+
 static err_t link_output(struct netif *n, struct pbuf *p) {
     frame f = {.size = p->tot_len};
     CHECK(p->tot_len <= FRAME && pbuf_copy_partial(p, f.data, p->tot_len, 0) == p->tot_len);
@@ -92,6 +121,7 @@ static err_t link_output(struct netif *n, struct pbuf *p) {
     if (!netif_is_up(n) || !netif_is_link_up(n)) return ERR_IF;
     put(&out, f.data, f.size);
     if (is_tcp(&f)) {
+        if (!is_peer) record_frame(&f);
         ++tcp_out;
         rst_out += (f.data[67] & TCP_RST) != 0;
         data_out += f.size - 54 - (f.data[66] >> 4) * 4;
@@ -161,7 +191,7 @@ static int transfer(int fd, queue *q, int writing) {
 
 // ---- The peer process ----
 
-enum { STEP, NEW, SEND, HOLD, FIN, NOTIFY, RST };
+enum { STEP, NEW, SEND, HOLD, FIN, NOTIFY, RST, WIDE };
 typedef struct { uint32_t op, value, now; } order;
 typedef struct {
     int32_t accepted, live, eof, error; // error is the lwIP err_t that ended it
@@ -178,12 +208,18 @@ static struct {
     struct tcp_pcb *pcb;
     SSL *ssl;
     uint32_t to_send, credit;
-    int hold, fin, notify;
+    int hold, fin, notify, wide;
 } P;
 
 static void peer_take(const uint8_t *data, size_t size) {
     for (size_t i = 0; i < size; ++i) CHECK(data[i] == pattern(0, P.r.received + i));
     P.r.received += (uint32_t)size;
+}
+
+// As tcp_recved, but with a window of 64 KiB, as a phone has, and not that of lwipopts.h.
+static void wide_recved(struct tcp_pcb *pcb) {
+    pcb->rcv_wnd = 0xffff;
+    tcp_update_rcv_ann_wnd(pcb);
 }
 
 static err_t peer_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
@@ -194,6 +230,7 @@ static err_t peer_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err
         else peer_take(q->payload, q->len);
     }
     if (P.hold) P.credit += p->tot_len;
+    else if (P.wide) wide_recved(pcb);
     else tcp_recved(pcb, p->tot_len);
     pbuf_free(p);
     return ERR_OK;
@@ -294,6 +331,7 @@ static void peer_order(order o) {
             P.credit -= n;
         }
         break;
+    case WIDE: P.wide = 1; wide_recved(P.pcb); tcp_ack_now(P.pcb); break;
     case NOTIFY: P.notify = P.fin = 1; break;
     case FIN: P.fin = 1; break;
     case RST: peer_end(1); break;
@@ -357,12 +395,43 @@ static void spoil(queue *q, int drop) {
     }
 }
 
+// What a hostile or odd peer may say. Changes its TCP frames on their way to the client.
+static int claim_window = -1, claim_mss; // MSS in every frame, also after the handshake
+static void sum_tcp(frame *f) {
+    size_t n = f->size - 54u;
+    f->data[18] = (uint8_t)(n >> 8); f->data[19] = (uint8_t)n;
+    f->data[70] = f->data[71] = 0;
+    uint32_t sum = (uint32_t)n + 6;
+    for (size_t i = 22; i < f->size; i += 2)
+        sum += (uint32_t)f->data[i] << 8 | (i + 1 < f->size ? f->data[i + 1] : 0);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    f->data[70] = (uint8_t)(~sum >> 8); f->data[71] = (uint8_t)~sum;
+}
+static void claim(queue *q) {
+    for (uint32_t i = 0; i < q->count; ++i) {
+        frame *f = &q->at[i];
+        if (!is_tcp(f) || f->data[67] & TCP_RST) continue;
+        if (claim_window >= 0) {
+            f->data[68] = (uint8_t)(claim_window >> 8);
+            f->data[69] = (uint8_t)claim_window;
+        }
+        if (claim_mss && !(f->data[67] & TCP_SYN) && f->size + 4 <= FRAME) {
+            memmove(f->data + 78, f->data + 74, f->size - 74u);
+            f->size += 4;
+            f->data[66] += 0x10;
+            memcpy(f->data + 74, (uint8_t[]){2, 4, (uint8_t)(claim_mss >> 8), (uint8_t)claim_mss}, 4);
+        }
+        sum_tcp(f);
+    }
+}
+
 static void tell(uint32_t op, uint32_t value) {
     order o = {op, value, now_ms};
     CHECK(++rounds < 400000);
     spoil(&out, drop_out);
     CHECK(all(to_peer, &o, sizeof o, 1) && transfer(to_peer, &out, 1));
     CHECK(all(from_peer, &peer, sizeof peer, 0) && transfer(from_peer, &in, 0));
+    if (claim_window >= 0 || claim_mss) claim(&in);
     spoil(&in, drop_in || !netif_is_link_up(&net) || !netif_is_up(&net));
     receive_frames();
 }
@@ -868,7 +937,7 @@ static void case_close(void) {
 // Lost segments are repeated long before the timeout of lwIP, which is at least 300 ms.
 static void case_repeat(void) {
     static const struct { uint32_t lose, most; } ways[] = {
-        {0, 60}, {1 << 9, 60}, {1 << 4 | 1 << 7 | 1 << 11 | 1 << 15, 160}, {1 << 20, 160}, {3 << 19, 320}};
+        {0, 60}, {1 << 9, 60}, {1 << 4 | 1 << 7 | 1 << 11 | 1 << 15, 160}, {1 << 20, 160}, {3 << 19, 400}};
     for (size_t i = 0; i < sizeof ways / sizeof *ways; ++i) {
         conn c;
         enum { FIRST = 60 * TCP_MSS, NEXT = 21 * TCP_MSS }; // the first opens the window
@@ -897,9 +966,158 @@ static void case_repeat(void) {
     settle(250);
     CHECK(tcp_out > before && !c.pcb->nrtx);
     settle(20000);
-    CHECK(c.pcb->nrtx && tcp_out - before <= 5 + c.pcb->nrtx);
+    CHECK(c.pcb->nrtx && tcp_out - before <= 10 + c.pcb->nrtx);
     drop_out = drop_in = 0;
     end(&c, AA_LWIP_STREAM_CLOSED);
+}
+
+// Whether the segments that wait in lwIP follow each other without a gap or an overlap.
+static void sound(const conn *c) {
+    for (const struct tcp_seg *s = c->pcb->unsent; s && s->next; s = s->next)
+        CHECK(TCP_SEQ_LEQ(lwip_ntohl(s->tcphdr->seqno) + s->len, lwip_ntohl(s->next->tcphdr->seqno)));
+}
+
+// Nothing is added to a segment that was sent before, whoever put it back into the queue.
+static void case_append(void) {
+    enum { REPEATED, FAST, TIMED_OUT, WAYS };
+    for (int way = 0; way < WAYS; ++way) for (int ending = 0; ending < 2; ++ending) {
+        conn c;
+        size_t sent = 0;
+        begin(&c, 0);
+        // A short one is the first, so Nagle would hold it, and others follow.
+        CHECK(put_bytes(&c, 0, 30000) == 30000);
+        sent = 30000;
+        settle(1000);
+        drop_out = 1;
+        CHECK(put_bytes(&c, sent, 300) == 300 && !c.pcb->unsent);
+        sent += 300;
+        for (int i = 0; i < 3; ++i) {
+            CHECK(put_bytes(&c, sent, 200) == 200);
+            sent += 200;
+            tcp_nagle_disable(c.pcb); // to have it sent
+            CHECK(tcp_output(c.pcb) == ERR_OK);
+            tcp_nagle_enable(c.pcb);
+        }
+        CHECK(c.pcb->unacked && c.pcb->unacked->next);
+        const u32_t una = lwip_ntohl(c.pcb->unacked->tcphdr->seqno);
+        if (way == REPEATED) CHECK(tcp_rexmit(c.pcb) == ERR_OK); // what the stream and lwIP use
+        if (way == FAST) { tcp_rexmit_fast(c.pcb); tcp_clear_flags(c.pcb, TF_INFR); }
+        if (way == TIMED_OUT) {
+            CHECK(tcp_rexmit_rto_prepare(c.pcb) == ERR_OK);
+            c.pcb->cwnd = 1; // so that it cannot go out
+        }
+        const struct tcp_seg *old = c.pcb->unsent;
+        CHECK(lwip_ntohl(old->tcphdr->seqno) == una && old->len == 300);
+        if (way != TIMED_OUT) c.pcb->cwnd = 1;
+        CHECK(!aa_lwip_stream_ready(c.s, 1));
+        CHECK(put_bytes(&c, sent, 100) == -1 && wants_write(&c));
+        if (ending) CHECK(aa_lwip_stream_finish(c.s) == AA_LWIP_STREAM_FINISHING);
+        CHECK(c.pcb->unsent == old && old->len == 300 && !(TCPH_FLAGS(old->tcphdr) & TCP_FIN));
+        CHECK(c.pcb->state == ESTABLISHED);
+        c.pcb->cwnd = 10 * TCP_MSS;
+        drop_out = 0;
+        if (ending) {
+            for (int i = 0; i < 200 && aa_lwip_stream_finish(c.s) == AA_LWIP_STREAM_FINISHING; ++i) turn();
+            CHECK(peer.received == sent && peer.eof);
+        } else {
+            wait_ready(&c, 1);
+            CHECK(put_bytes(&c, sent, 5000) == 5000);
+            settle(3000);
+            CHECK(peer.received == sent + 5000);
+        }
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
+}
+
+// Uploads to a peer with a large window, in writes of any size, with and without losses. The
+// peer checks each byte, and so does record_frame.
+static void case_wide(void) {
+    for (int round = 0; round < 60; ++round) {
+        enum { TOTAL = 700000 };
+        conn c;
+        size_t sent = 0;
+        begin(&c, 0);
+        tell(WIDE, 0);
+        lossy = round & 1;
+        creep = round % 7 == 3; // also a clock that never stands still
+        while (sent < TOTAL || peer.received < TOTAL) {
+            while (sent < TOTAL && aa_lwip_stream_ready(c.s, 1)) {
+                size_t size = 1 + dice() % (round % 3 ? 4200 : 400);
+                int n = put_bytes(&c, sent, LWIP_MIN(TOTAL - sent, size));
+                CHECK(n > 0 || wants_write(&c)); // lwIP may have room for bytes but not for a pbuf
+                if (n > 0) sent += (size_t)n;
+                sound(&c);
+            }
+            if (round % 5 == 4 && !(dice() % 40)) { drop_in = 1; settle(150); drop_in = 0; }
+            turn();
+        }
+        lossy = creep = 0;
+        const aa_lwip_stream_stats s = aa_lwip_stream_get_stats(c.s);
+        CHECK(s.unacked <= TOTAL && s.acked + s.unacked == TOTAL);
+        if (round % 5 != 4 && !(round & 1)) CHECK(s.repeats <= (round % 7 == 3) && !s.lwip_repeats);
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
+}
+
+// Windows and segment sizes that lwIP asserts on, or that would leave it without progress.
+static void case_claims(void) {
+    for (int way = 0; way < 6; ++way) {
+        conn c;
+        size_t sent = 0;
+        claim_window = way == 5 ? 0 : 1;
+        begin(&c, 0);
+        CHECK(c.pcb->snd_wnd == (tcpwnd_size_t)claim_window);
+        CHECK(put_bytes(&c, 0, 5000) > 0);
+        sent = (size_t)aa_lwip_stream_get_stats(c.s).unacked;
+        settle(700);
+        static const int windows[] = {100, 300, 2, 100, 100, 0};
+        claim_window = windows[way];
+        if (way >= 3) claim_mss = way == 3 ? 64 : 1;
+        for (int i = 0; i < 100; ++i) {
+            turn();
+            if (!aa_lwip_stream_ready(c.s, 1)) continue;
+            int n = put_bytes(&c, sent, 1 + dice() % 3000);
+            if (n > 0) sent += (size_t)n;
+        }
+        CHECK(c.pcb->mss == TCP_MSS);
+        claim_window = -1;
+        claim_mss = 0;
+        for (int i = 0; i < 4000 && peer.received < sent; ++i) { turn(); aa_lwip_stream_ready(c.s, 1); }
+        CHECK(peer.received == sent && c.s->status == AA_LWIP_STREAM_OPEN);
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
+}
+
+// Time in which the peer is away does not count.
+static uint32_t away_from, away_to;
+static uint32_t test_present(void *ctx, uint32_t ms) {
+    (void)ctx;
+    uint32_t from = now_ms - ms, a = LWIP_MAX(from, away_from), b = LWIP_MIN(now_ms, away_to);
+    return b > a ? ms - (b - a) : ms;
+}
+static void case_away(void) {
+    for (int told = 0; told < 2; ++told) {
+        conn c;
+        begin(&c, 0);
+        if (told) aa_lwip_stream_set_present(c.s, test_present);
+        CHECK(put_bytes(&c, 0, 20000) == 20000);
+        settle(1000);
+        int before = tcp_out;
+        away_from = now_ms;
+        away_to = now_ms + 3000; // longer than lwIP's timeout
+        drop_out = drop_in = 1;
+        CHECK(put_bytes(&c, 20000, 20000) == 20000);
+        int first = tcp_out - before;
+        while ((int32_t)(now_ms - away_to) < 0) { turn(); aa_lwip_stream_ready(c.s, 0); }
+        const aa_lwip_stream_stats s = aa_lwip_stream_get_stats(c.s);
+        CHECK(told ? !s.repeats && !s.lwip_repeats && tcp_out - before == first :
+                     s.repeats && tcp_out - before > first);
+        CHECK(s.waiting_ms >= 3000 && s.longest_ms >= s.waiting_ms && s.unacked == 20000);
+        drop_out = drop_in = 0;
+        settle(1500);
+        CHECK(peer.received == 40000 && !aa_lwip_stream_get_stats(c.s).unacked);
+        end(&c, AA_LWIP_STREAM_CLOSED);
+    }
 }
 
 // The polite end: everything arrives, then FIN, and no RST once the peer has all of it.
@@ -1359,7 +1577,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"write-wait", case_write_wait}, {"read-wait", case_read_wait}, {"no-memory", case_no_memory},
     {"fin", case_fin}, {"reset", case_reset}, {"gate", case_gate},
     {"link-loss", case_link_loss}, {"held-packets", case_held_packets},
-    {"repeat", case_repeat}, {"finish", case_finish}, {"close", case_close}, {"close-inside", case_close_inside},
+    {"repeat", case_repeat}, {"append", case_append}, {"wide", case_wide}, {"claims", case_claims},
+    {"away", case_away}, {"finish", case_finish}, {"close", case_close}, {"close-inside", case_close_inside},
     {"close-in-attach", case_close_in_attach},
     {"tls12", case_tls12}, {"tls13", case_tls13}, {"tls-deadline", case_tls_deadline},
     {"tls-error", case_tls_error},

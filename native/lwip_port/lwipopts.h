@@ -22,6 +22,9 @@
 #define LWIP_IPV6_MLD 1
 #define LWIP_ICMP6 1
 #define LWIP_IPV6_NUM_ADDRESSES 1
+// Otherwise any neighbour can take our only address away by claiming it. AWDL has no such
+// detection either.
+#define LWIP_IPV6_DUP_DETECT_ATTEMPTS 0
 
 // Link-local only: no forwarding, address configuration or fragments. Received fragments
 // are dropped. Datagrams to send must fit the MTU, which lwIP does not check then.
@@ -43,6 +46,11 @@
 #define LWIP_HOOK_TCP_ISN(local, lport, remote, rport) \
     ((void)(local), (void)(lport), (void)(remote), (void)(rport), aa_lwip_random())
 #define LWIP_TCP_TIMESTAMPS 0 // would send the uptime
+// Reads options only in a SYN. lwIP would take a new MSS at any time, and then assert on
+// segments that are already queued. No option for later was ever agreed. optlen is a variable
+// of tcp_input.
+#define LWIP_HOOK_TCP_INPACKET_PCB(pcb, hdr, optlen, opt1len, opt2, p) \
+    ((void)((TCPH_FLAGS(hdr) & TCP_SYN) || ((optlen) = 0)), ERR_OK)
 
 // 1500 byte MTU less the IPv6 and TCP headers. Lowered per connection to the netif's MTU.
 #define TCP_MSS 1440
@@ -64,7 +72,7 @@
 // Static memory only. A full pool fails that one operation.
 #define MEM_ALIGNMENT 8
 #define MEM_SIZE (128 * 1024)
-#define MEMP_NUM_TCP_PCB 4
+#define MEMP_NUM_TCP_PCB 8 // 3 of lwip_discover.h, or 1 of lwip_send.h, and some that still end
 #define MEMP_NUM_TCP_PCB_LISTEN 1
 #define MEMP_NUM_UDP_PCB 2
 #define MEMP_NUM_TCP_SEG (2 * TCP_SND_QUEUELEN)

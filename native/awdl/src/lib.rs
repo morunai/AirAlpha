@@ -9,7 +9,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use owly_awdl::sync::{SLOT_US, UNICAST_GUARD_US};
+use owly_awdl::sync::{PERIOD_US, SLOT_US, UNICAST_GUARD_US};
 use owly_awdl::{
     Action, Channel, Config, Frame, Input, Ipv6Packet, MacAddr, Node, Presence, RadioConstraints,
     TxRate, Time, UNICAST_QUEUE,
@@ -65,6 +65,10 @@ const ACTIONS: usize = 8;
 const ACTION_LATE: u64 = UNICAST_GUARD_US;
 const MULTICAST_LATE: u64 = 100_000;
 const UNICAST_LATE: u64 = 2_000_000;
+/// Between echoes that keep a peer awake.
+const ECHO: u64 = 20_000;
+/// That of Owly's own echoes, so the node keeps the answers to itself.
+const ECHO_ID: u16 = 0x4f77;
 
 #[repr(C)]
 pub struct CConfig {
@@ -94,6 +98,7 @@ pub struct CEvent {
     mac: [u8; 6],
     data: *const u8,
     length: usize,
+    rssi: i8,
 }
 
 #[repr(C)]
@@ -106,12 +111,34 @@ pub struct CStatus {
     received: u64,
     malformed: u64,
     dropped: u64,
+    late: u64,
+    echoes: u64,
+    offset: i64,
+}
+
+#[repr(C)]
+pub struct CPeer {
+    mac: [u8; 6],
+    usable: u8,
+    device_class: u8,
+    rssi: i8,
+    slots: u8,
+    channels: [u8; 16],
+    silent: u64,
+    offset: i64,
+}
+
+struct KeepAwake {
+    mac: MacAddr,
+    next: u64,
+    until: u64,
 }
 
 struct Event {
     kind: c_int,
     mac: MacAddr,
     data: Vec<u8>,
+    rssi: i8,
 }
 
 pub struct Awdl {
@@ -123,6 +150,9 @@ pub struct Awdl {
     actions: VecDeque<(u64, Frame)>,
     data: VecDeque<(u64, Frame)>,
     dropped: u64,
+    late: u64,
+    echoes: u64,
+    awake: Option<KeepAwake>,
     // Lent to the caller.
     frame: Vec<u8>,
     event: Vec<u8>,
@@ -145,16 +175,19 @@ impl Awdl {
                     kind: PEER_UP,
                     mac: p.mac,
                     data: p.name.into_bytes(),
+                    rssi: p.rssi.unwrap_or(i8::MAX),
                 }),
                 Action::PeerDown(mac) => self.events.push_back(Event {
                     kind: PEER_DOWN,
                     mac,
                     data: Vec::new(),
+                    rssi: i8::MAX,
                 }),
                 Action::Deliver(p) => self.events.push_back(Event {
                     kind: PACKET,
                     mac: p.src,
                     data: p.data,
+                    rssi: i8::MAX,
                 }),
             }
         }
@@ -172,6 +205,46 @@ impl Awdl {
             now.0.saturating_sub(*at) <= limit && node.send_wait(f.to, now).is_some()
         });
         self.dropped += (before - self.actions.len() - self.data.len()) as u64;
+    }
+
+    /// Sends an echo if it is time for one and nothing else goes to the peer.
+    fn keep_awake(&mut self) {
+        let Some(k) = &mut self.awake else { return };
+        let (now, to) = (self.last, k.mac);
+        let wait = self.node.send_wait(to, Time(now));
+        let Some(wait) = wait.filter(|_| now < k.until) else {
+            self.awake = None;
+            return;
+        };
+        if now < k.next {
+            return;
+        }
+        k.next = now + if wait > 0 { wait } else { ECHO };
+        if wait > 0 || self.node.backlog() > 0 || self.data.iter().any(|(_, f)| f.to == to) {
+            return;
+        }
+        self.echoes += 1;
+        let own = self.node.config().addr;
+        let packet = Ipv6Packet::echo_request(own, to, ECHO_ID, self.echoes as u16, b"owly");
+        self.handle(Input::Outbound { now: Time(now), packet });
+    }
+
+    /// Of the `us` before `now`, those in which unicast to a peer could go, by the schedule
+    /// as it is known now.
+    fn present(&self, to: MacAddr, now: u64, us: u64) -> u64 {
+        // The schedule repeats, and the clock only counts forwards: look at later periods.
+        let end = now + (us / PERIOD_US + 2) * PERIOD_US;
+        let (mut t, mut sum) = (end - us, 0);
+        while t < end {
+            let left = self.node.clock().next_slot_us(Time(t));
+            let step = left.min(end - t);
+            let middle = Time(t + left - SLOT_US / 2); // clear of the guards
+            if self.node.send_wait(to, middle).is_none_or(|w| w == 0) {
+                sum += step;
+            }
+            t += step;
+        }
+        sum
     }
 
     /// Whether `now` is acceptable, which makes it the latest time.
@@ -219,6 +292,9 @@ pub unsafe extern "C" fn aa_awdl_create(config: *const CConfig, now: u64) -> *mu
         actions: VecDeque::new(),
         data: VecDeque::new(),
         dropped: 0,
+        late: 0,
+        echoes: 0,
+        awake: None,
         frame: Vec::new(),
         event: Vec::new(),
     }))
@@ -249,6 +325,10 @@ pub unsafe extern "C" fn aa_awdl_receive(
     if a.events.len() >= EVENTS {
         return FULL;
     }
+    if at.saturating_add(RECEIVE_LATE) < a.last {
+        a.late += 1;
+        return OK;
+    }
     if !a.advance(at, RECEIVE_LATE) {
         return CLOCK;
     }
@@ -269,7 +349,46 @@ pub unsafe extern "C" fn aa_awdl_tick(a: *mut Awdl, now: u64) -> c_int {
         return CLOCK;
     }
     a.handle(Input::Timer(Time(now)));
+    a.keep_awake();
     OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aa_awdl_keep_awake(
+    a: *mut Awdl,
+    mac: *const [u8; 6],
+    now: u64,
+    ms: u32,
+) -> c_int {
+    let (Some(a), Some(mac)) = (unsafe { a.as_mut() }, unsafe { mac.as_ref() }) else {
+        return ARGUMENT;
+    };
+    let mac = MacAddr(*mac);
+    let old = a.awake.take_if(|k| k.mac == mac);
+    if ms == 0 {
+        return OK;
+    }
+    if !a.node.peer(mac).is_some_and(|p| p.valid) {
+        return NO_PEER;
+    }
+    let until = now.saturating_add(ms as u64 * 1000);
+    a.awake = Some(KeepAwake { mac, next: old.map_or(now, |k| k.next), until });
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aa_awdl_present(
+    a: *const Awdl,
+    mac: *const [u8; 6],
+    now: u64,
+    ms: u32,
+) -> u32 {
+    match (unsafe { a.as_ref() }, unsafe { mac.as_ref() }) {
+        (Some(a), Some(mac)) if now <= TIME_MAX => {
+            (a.present(MacAddr(*mac), now, ms as u64 * 1000) / 1000) as u32
+        }
+        _ => ms,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -330,6 +449,10 @@ pub unsafe extern "C" fn aa_awdl_take_frame(a: *mut Awdl, now: u64, out: *mut CF
         let Some((at, frame)) = open.and_then(|i| a.data.remove(i)) else {
             return 0;
         };
+        // Any data keeps the peer awake.
+        if let Some(k) = a.awake.as_mut().filter(|k| k.mac == frame.to) {
+            k.next = now + ECHO;
+        }
         // To the end of this slot, or of the next one if the receiver stays for it.
         let end = now + a.node.clock().next_slot_us(time);
         let stays = a.node.send_wait(frame.to, Time(end)) == Some(0);
@@ -368,6 +491,7 @@ pub unsafe extern "C" fn aa_awdl_take_event(a: *mut Awdl, out: *mut CEvent) -> c
         mac: e.mac.0,
         data: a.event.as_ptr(),
         length: a.event.len(),
+        rssi: e.rssi,
     };
     unsafe { out.write(event) };
     1
@@ -381,7 +505,35 @@ pub unsafe extern "C" fn aa_awdl_deadline(a: *const Awdl) -> u64 {
     let now = Time(a.last);
     let waits = a.data.iter().filter_map(|(_, f)| a.node.send_wait(f.to, now));
     let held = waits.filter(|&w| w > 0).min().map_or(u64::MAX, |w| a.last + w);
-    a.timer.min(held)
+    a.timer.min(held).min(a.awake.as_ref().map_or(u64::MAX, |k| k.next))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aa_awdl_get_peer(
+    a: *const Awdl,
+    index: usize,
+    now: u64,
+    out: *mut CPeer,
+) -> c_int {
+    let (Some(a), false) = (unsafe { a.as_ref() }, out.is_null()) else {
+        return 0;
+    };
+    let Some(p) = a.node.peers().nth(index) else {
+        return 0;
+    };
+    let home = a.node.config().radio.channel.0;
+    let peer = CPeer {
+        mac: p.mac.0,
+        usable: p.valid.into(),
+        device_class: p.devclass,
+        rssi: p.rssi.unwrap_or(i8::MAX),
+        slots: p.sequence.map_or(0, |s| s.count(home)) as u8,
+        channels: p.sequence.map_or([0; 16], |s| s.channels()),
+        silent: now.saturating_sub(p.last_seen.0),
+        offset: p.sync_offset_us.unwrap_or(0),
+    };
+    unsafe { out.write(peer) };
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -399,6 +551,9 @@ pub unsafe extern "C" fn aa_awdl_get_status(a: *const Awdl, now: u64, out: *mut 
         received: s.rx_action + s.rx_data,
         malformed: s.rx_malformed,
         dropped: a.dropped + s.dropped_no_peer + s.dropped_queue_full + s.dropped_expired,
+        late: a.late,
+        echoes: a.echoes,
+        offset: a.node.peer(a.node.election().sync).and_then(|p| p.sync_offset_us).unwrap_or(0),
     };
     unsafe { out.write(status) };
 }

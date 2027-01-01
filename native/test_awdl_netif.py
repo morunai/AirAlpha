@@ -40,11 +40,12 @@ BUILDS = {"plain": ["-O2"],
 
 
 def main(doc, name, modules, cases, forbidden=None, ssl=None, arguments=lambda tmp: [],
-         verify=lambda *_: None):
+         verify=lambda *_: None, options_change=()):
     """Builds native/test_NAME.c with modules, and runs its cases, all in parallel.
 
     forbidden: what the program may not import, instead of ALLOWED. ssl: OpenSSL 3 to compile and link with.
     arguments(tmp) gives further arguments for a case, verify(directory, case) checks files.
+    options_change: pairs of text to replace in lwipopts.h.
     """
     parser = argparse.ArgumentParser(description=doc, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -82,6 +83,12 @@ def main(doc, name, modules, cases, forbidden=None, ssl=None, arguments=lambda t
     assert removed == 1, "the platform check of arch/cc.h has changed"
     (tmp / "port/arch").mkdir(parents=True)
     (tmp / "port/arch/cc.h").write_text(header)
+    if options_change:
+        text = (HERE / "lwip_port/lwipopts.h").read_text()
+        for old, new in options_change:
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        (tmp / "port/lwipopts.h").write_text(text)
     more = arguments(tmp)
 
     def build(kind):
@@ -137,4 +144,4 @@ def main(doc, name, modules, cases, forbidden=None, ssl=None, arguments=lambda t
 
 
 if __name__ == "__main__":
-    main(__doc__, "awdl_netif", MODULES, ["edges", "transfer", "shared", "linkloss"])
+    main(__doc__, "awdl_netif", MODULES, ["edges", "transfer", "shared", "linkloss", "pause"])

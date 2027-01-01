@@ -23,19 +23,28 @@
 //   stop waiting when aa_lwip_stream_ready(s, writable) is 1, then repeat the SSL call
 //
 // LOST SEGMENTS. lwIP has no SACK and repairs one loss for each round trip at best, or only
-// after its timeout. So a stream also repeats the first segment without an ACK after 100 ms
-// of silence, then after 200 ms and so on, at most 5 times, and the next missing one at once
-// when an ACK shows that more than one was lost. All through lwIP, whose timeout goes on.
+// after its timeout. So a stream also repeats the first segment without an ACK, once no new
+// ACK has come for clearly longer than has been usual on this connection, and the next missing
+// one at once when an ACK shows that more than one was lost. All through lwIP, whose timeout
+// goes on. Time in which the peer cannot hear us does not count for either, if
+// aa_lwip_stream_set_present says so. lwIP then gives up a silent peer later, so have a limit
+// of your own.
 //
-// LINK LOSS. lwIP's timers may send between two calls here, which this module cannot see.
-// So on every link loss, rejoin or replacement the caller must, in this order
-//   1. call netif_set_link_down and netif_set_down at once, also if the interface is
-//      already back. lwIP then finds no route for this connection, and the second call
-//      drops packets of it that still wait for the peer's MAC address. Without it they
-//      would go out over the new link, even after close. The output function of the netif
-//      must drop everything by itself too, as lwIP does not check every packet
-//   2. call aa_lwip_stream_close, before netif_set_up, netif_set_link_up, netif_remove or
-//      any change of address. Otherwise the old connection goes on over the new link.
+// SENT BYTES NEVER CHANGE. lwIP adds new data, or the FIN, to its last unsent segment. After
+// a repeat that can be one from the middle of the stream. So while the last unsent segment
+// was sent before, nothing is written and ready says 0. Nagle is on, but not for that one.
+//
+// LINK LOSS. lwIP's timers may send between two calls here, which this module cannot see. So
+// on every link loss, rejoin or replacement the caller must, in this order
+//   1. set the link down and the netif down at once, also if the interface is already back:
+//      aa_awdl_netif_link_down for AWDL, else netif_set_link_down and netif_set_down. lwIP
+//      then finds no route, and the second call discards packets that still wait for the
+//      peer's MAC address. The output function of the netif must drop everything by itself
+//      too, as lwIP does not check every packet
+//   2. report it to the search, with aa_link_search_down or _rejoin
+//   3. call aa_lwip_stream_close
+//   4. only then set the netif and its link up again, remove it or change its address.
+//      Otherwise the old connection goes on over the new link
 
 enum {
     AA_LWIP_STREAM_IDLE = 0,        // never attached, so zero the struct first
@@ -78,9 +87,17 @@ typedef struct {
     uint8_t stalled;        // lwIP took less than offered, and nothing was freed since
     uint8_t eof;            // the peer sent FIN
     uint8_t finishing;      // aa_lwip_stream_finish was called
-    uint8_t quiet;          // ticks without an ACK for what was sent
+    uint8_t quiet;          // repeats since the last new ACK
+    uint8_t tries;          // pcb->nrtx as last seen
     uint8_t holes;          // segments before recover were lost
     uint32_t recover;
+    uint32_t heard;         // sys_now() of the last new ACK, or when it began to wait for one
+    uint8_t alone;          // nothing was on its way before that
+    uint32_t usual, least;  // ms from there to the next ACK, without loss
+    uint32_t repeated;      // sys_now() of the last repeat
+    uint32_t (*present)(void *ctx, uint32_t ms);
+    uint32_t repeats, lwip_repeats, longest;
+    uint64_t written, acked;
     size_t head, used;      // ring
     uint8_t rx[AA_LWIP_STREAM_RX]; // received data is copied here, so no pbuf is kept
 } aa_lwip_stream;
@@ -117,6 +134,22 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
 // Check comes first each time. If it gives up, or the link differs, the connection is
 // aborted and unread data is dropped. After AA_LWIP_STREAM_RESET, data received before is
 // still readable, e.g. an early rejection, and status may yet become a reason from check.
+
+// Optional, after attach: of the last ms milliseconds, how many the peer could hear us, e.g.
+// from aa_awdl_netif_present. Gets the ctx of check, also inside lwIP's timers, and must be
+// quick and not call lwIP. NULL: always.
+void aa_lwip_stream_set_present(aa_lwip_stream *s, uint32_t (*present)(void *ctx, uint32_t ms));
+
+// For limits and logs. Also after the connection has ended, until *s is zeroed.
+typedef struct {
+    uint64_t acked;        // bytes that the peer has acknowledged
+    uint32_t unacked;      // bytes written that it has not, also once the connection is gone
+    uint32_t waiting_ms;   // how long there has been no new ACK, 0 if nothing waits for one
+    uint32_t longest_ms;   // the longest of these times
+    uint32_t repeats;      // segments repeated early by the stream
+    uint32_t lwip_repeats; // times lwIP repeated by itself, as far as seen
+} aa_lwip_stream_stats;
+aa_lwip_stream_stats aa_lwip_stream_get_stats(const aa_lwip_stream *s);
 
 // 1 if the SSL call that wanted to write, or to read if writable is 0, should be repeated,
 // also because it will now fail. 0 to go on waiting. Runs check like any I/O, so calling it

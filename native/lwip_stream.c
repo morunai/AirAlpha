@@ -2,6 +2,7 @@
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/tcp_priv.h" // tcp_abandon without RST, and tcp_input_pcb
+#include "lwip/sys.h"
 #include "lwip/tcp.h"
 #include <string.h>
 
@@ -13,6 +14,10 @@
 #endif
 _Static_assert(AA_LWIP_STREAM_RX == TCP_WND, "the ring must hold one receive window");
 _Static_assert(TCP_SLOW_INTERVAL == 100, "on_poll");
+
+// Milliseconds without an ACK beyond the usual before a repeat, and more for a lone segment,
+// whose ACK may be delayed. The next repeats wait twice, three times as long and so on.
+enum { LATE = 30, LATE_LONE = 100, REPEATS = 10 };
 
 // The zone is the netif index, so the index must still lead to the same netif. A removed
 // netif is only compared here, never read.
@@ -30,9 +35,24 @@ static void forget_freed(aa_lwip_stream *s) {
     s->pcb = NULL;
 }
 
+// Whether anything still needs an ACK.
+static int waiting(const aa_lwip_stream *s) {
+    return s->pcb && (s->pcb->unacked || s->pcb->unsent);
+}
+
+static uint32_t silence(const aa_lwip_stream *s) { return waiting(s) ? sys_now() - s->heard : 0; }
+
+// Of the last ms, how many the peer could hear us.
+static uint32_t on_air(const aa_lwip_stream *s, uint32_t ms) {
+    return ms && s->present ? s->present(s->ctx, ms) : ms;
+}
+
+static void note_gap(aa_lwip_stream *s) { s->longest = LWIP_MAX(s->longest, silence(s)); }
+
 // Ends the connection and forgets unread data. Never from inside a callback for pcb.
 static void drop(aa_lwip_stream *s, int reset) {
     struct tcp_pcb *pcb = s->pcb;
+    note_gap(s);
     s->pcb = NULL;
     s->head = s->used = 0;
     if (!pcb) return;
@@ -81,16 +101,33 @@ static int allowed(aa_lwip_stream *s) {
 // The same for all I/O of the caller.
 static int usable(aa_lwip_stream *s) { return s && !s->finishing && allowed(s); }
 
+// Whether lwIP may add to its queue. tcp_write and tcp_send_fin extend the last unsent
+// segment, which must not have been sent before. Nothing from snd_nxt on ever was.
+static int may_append(const struct tcp_pcb *pcb) {
+    const struct tcp_seg *last = pcb->unsent;
+    while (last && last->next) last = last->next;
+    return !last || TCP_SEQ_GEQ(lwip_ntohl(last->tcphdr->seqno), pcb->snd_nxt);
+}
+
+// Nagle keeps the segments of an upload full, but must not hold one that is sent again.
+// Called before each output of lwIP that follows a call from here or a callback.
+static void set_nagle(struct tcp_pcb *pcb) {
+    if (may_append(pcb)) tcp_nagle_enable(pcb);
+    else tcp_nagle_disable(pcb);
+}
+
 // Errors stay queued in lwIP, which tries again from its timers. If the route is gone, the
 // next check ends the connection.
 static void output(aa_lwip_stream *s) {
     s->busy = 1;
+    set_nagle(s->pcb);
     tcp_output(s->pcb);
     s->busy = 0;
 }
 
 static int has_room(const aa_lwip_stream *s) {
-    return !s->stalled && tcp_sndbuf(s->pcb) && tcp_sndqueuelen(s->pcb) < TCP_SND_QUEUELEN;
+    return !s->stalled && may_append(s->pcb) && tcp_sndbuf(s->pcb) &&
+           tcp_sndqueuelen(s->pcb) < TCP_SND_QUEUELEN;
 }
 
 // lwIP callbacks. They only note what happened: no lwIP call that could free the pcb, and
@@ -120,37 +157,83 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
     return ERR_OK;
 }
 
-// Queues the first segment without an ACK again. lwIP sends it after the callback. Does not
+// Queues the first segment without an ACK again, for the output that must follow. Does not
 // count as one of lwIP's own attempts, which would make its timeout longer.
-static void repeat(struct tcp_pcb *pcb) {
+static void repeat(aa_lwip_stream *s, struct tcp_pcb *pcb) {
     u8_t attempts = pcb->nrtx;
-    tcp_rexmit(pcb);
+    s->repeats += tcp_rexmit(pcb) == ERR_OK;
     pcb->nrtx = attempts;
 }
 
+// Whether lwIP has repeated something by itself since the last call.
+static int lwip_repeated(aa_lwip_stream *s, const struct tcp_pcb *pcb) {
+    int more = pcb->nrtx > s->tries;
+    s->tries = pcb->nrtx;
+    s->lwip_repeats += (uint32_t)more;
+    return more;
+}
+
+// Queues a repeat if it is time for one. What follows is then often lost too.
+static int repeat_late(aa_lwip_stream *s) {
+    const struct tcp_seg *first = s->pcb->unacked;
+    if (lwip_repeated(s, s->pcb) || !first || s->quiet >= REPEATS) return 0;
+    uint32_t late = (s->usual + (first->next ? LATE : LATE_LONE)) * (s->quiet + 1u);
+    uint32_t time = silence(s);
+    if (time < late || on_air(s, time) < late) return 0;
+    ++s->quiet;
+    s->repeated = sys_now();
+    if (!s->holes) {
+        s->holes = 1;
+        s->recover = s->pcb->snd_nxt;
+    }
+    repeat(s, s->pcb);
+    return 1;
+}
+
+// Learns from an ACK how long silence usually lasts: round trip, delayed ACKs and all.
+static void learn(aa_lwip_stream *s, uint32_t now) {
+    uint32_t gap = now - s->heard;
+    s->longest = LWIP_MAX(s->longest, gap);
+    if (gap > LATE / 5) gap = on_air(s, gap);
+    int clean = !s->quiet && !s->tries;
+    if (clean && s->alone && (!s->least || gap < s->least)) s->least = gap;
+    // An ACK this soon after a repeat is not for the repeat, so nothing was lost.
+    int early = s->quiet && (!s->least || now - s->repeated < s->least * 3 / 4);
+    if (early) s->holes = 0;
+    if (early || (clean && !s->holes)) s->usual = LWIP_MAX(gap, s->usual - s->usual / 32);
+    s->alone = 0;
+    s->heard = now;
+}
+
 static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t length) {
-    (void)length;
     aa_lwip_stream *s = arg;
-    s->stalled = s->quiet = 0;
+    learn(s, sys_now());
+    s->acked += length;
+    s->stalled = s->quiet = s->tries = 0;
     // As in RFC 6582: an ACK for only a part of what was sent before the loss.
-    if (s->holes && TCP_SEQ_LT(pcb->lastack, s->recover)) repeat(pcb);
+    if (s->holes && TCP_SEQ_LT(pcb->lastack, s->recover)) repeat(s, pcb);
     else s->holes = 0;
+    set_nagle(pcb);
     return ERR_OK;
 }
 
-// After each tick of 100 ms without a new ACK.
+// Every 100 ms, also if nobody calls ready.
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
     aa_lwip_stream *s = arg;
     s->stalled = 0; // for memory that something else than this connection has freed
-    if (!pcb->unacked) s->quiet = 0;
-    else if (s->quiet < 16 && !(++s->quiet & (s->quiet - 1))) repeat(pcb);
+    repeat_late(s);
+    // Hold lwIP's timeout while the peer is away.
+    if (pcb->rtime > 0 && s->present &&
+        s->present(s->ctx, TCP_SLOW_INTERVAL) < TCP_SLOW_INTERVAL / 2) --pcb->rtime;
+    set_nagle(pcb);
     return ERR_OK;
 }
 
 // lwIP frees the pcb itself. Unread data stays readable.
 static void on_error(void *arg, err_t err) {
     aa_lwip_stream *s = arg;
-    s->pcb = NULL;
+    s->pcb = NULL; // which lwIP has already freed
+    if (err == ERR_ABRT) s->longest = LWIP_MAX(s->longest, sys_now() - s->heard); // gave up
     if (s->finishing && err == ERR_CLSD) return; // both ends are done
     if (s->status != AA_LWIP_STREAM_OPEN) return;
     s->status = AA_LWIP_STREAM_RESET;
@@ -192,12 +275,17 @@ static int bio_write(BIO *bio, const char *in, int size) {
     // tcp_write takes all or nothing, so one segment at a time uses what memory there is.
     size_t done = 0;
     err_t err = ERR_OK;
+    if (!waiting(s)) {
+        s->heard = sys_now();
+        s->alone = 1;
+    }
     while (done < (size_t)size && has_room(s)) {
         size_t n = LWIP_MIN((size_t)size - done, tcp_sndbuf(s->pcb));
         n = LWIP_MIN(n, tcp_mss(s->pcb));
         err = tcp_write(s->pcb, in + done, (u16_t)n, TCP_WRITE_FLAG_COPY);
         if (err != ERR_OK) break;
         done += n;
+        s->written += n;
     }
     if (err != ERR_OK && err != ERR_MEM) {
         s->status = AA_LWIP_STREAM_RESET;
@@ -301,7 +389,13 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
     s->bio = b;
     s->pcb = pcb;
     s->error = 0;
-    s->stalled = s->eof = s->finishing = s->quiet = s->holes = 0;
+    s->stalled = s->eof = s->finishing = s->quiet = s->tries = s->holes = 0;
+    s->heard = sys_now();
+    s->present = NULL;
+    // The largest window the peer has ever announced, which tcp_write takes half of for the
+    // size of a segment. It asserts if that is less than what an earlier, smaller window made
+    // it queue. So always the full size. A segment that does not fit is split by lwIP.
+    pcb->snd_wnd_max = LWIP_MAX(pcb->snd_wnd_max, (tcpwnd_size_t)(2 * tcp_mss(pcb)));
     s->head = s->used = 0;
     tcp_bind_netif(pcb, NULL);
     tcp_arg(pcb, s);
@@ -313,9 +407,23 @@ int aa_lwip_stream_attach(aa_lwip_stream *s, struct tcp_pcb *pcb,
     return s->status = AA_LWIP_STREAM_OPEN;
 }
 
+void aa_lwip_stream_set_present(aa_lwip_stream *s, uint32_t (*present)(void *ctx, uint32_t ms)) {
+    if (s) s->present = present;
+}
+
+aa_lwip_stream_stats aa_lwip_stream_get_stats(const aa_lwip_stream *s) {
+    if (!s) return (aa_lwip_stream_stats){0};
+    uint32_t now = silence(s);
+    return (aa_lwip_stream_stats){
+        .acked = s->acked, .unacked = (uint32_t)(s->written - s->acked),
+        .waiting_ms = now, .longest_ms = LWIP_MAX(now, s->longest), .repeats = s->repeats,
+        .lwip_repeats = s->lwip_repeats};
+}
+
 int aa_lwip_stream_ready(aa_lwip_stream *s, int writable) {
     LWIP_ASSERT_CORE_LOCKED();
     if (!usable(s) || !s->pcb) return 1;
+    if (repeat_late(s)) output(s);
     if (!s->holes && s->pcb->flags & TF_INFR) { // lwIP has just seen a loss
         s->holes = 1;
         s->recover = s->pcb->snd_nxt;
@@ -333,11 +441,13 @@ int aa_lwip_stream_finish(aa_lwip_stream *s) {
         s->busy = 0;
         s->head = s->used = 0;
     }
-    // Without memory lwIP sends the FIN later by itself, and this changes nothing.
-    if (s->pcb->state == ESTABLISHED || s->pcb->state == CLOSE_WAIT) {
+    // Without memory lwIP would send the FIN later by itself, and not ask may_append.
+    if ((s->pcb->state == ESTABLISHED || s->pcb->state == CLOSE_WAIT) && may_append(s->pcb)) {
+        if (!waiting(s)) s->heard = sys_now();
         s->busy = 1;
         tcp_shutdown(s->pcb, 0, 1);
         s->busy = 0;
+        tcp_clear_flags(s->pcb, TF_CLOSEPEND); // the next call tries again
     }
     switch (s->pcb->state) {
     case TIME_WAIT: return AA_LWIP_STREAM_FINISHED;

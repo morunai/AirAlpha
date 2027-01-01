@@ -16,7 +16,7 @@
 #include <openssl/rand.h>
 #include <sys/mman.h>
 
-enum { DISCOVER, ASK, UPLOAD, REQUESTS, ROOM = 4 << 20, NOTIFY = 1, FIN = 2, RST = 4 };
+enum { DISCOVER, ASK, UPLOAD, REQUESTS, ROOM = 12 << 20, LARGE = 10000000, NOTIFY = 1, FIN = 2, RST = 4 };
 typedef struct {
     int declines, accepted, overlapped;
     int ended[2];       // how each connection ended for the phone
@@ -55,12 +55,17 @@ static struct { struct tcp_pcb *pcb; SSL *ssl; int fin, closing; } R;
 #define ENDED seen->ended[seen->accepted - 1]
 
 static int anyone(int ok, X509_STORE_CTX *ctx) { (void)ok; (void)ctx; return 1; }
+// As tcp_recved, but with a window of 64 KiB, as a phone has, and not that of lwipopts.h.
+static void wide_recved(struct tcp_pcb *pcb) {
+    pcb->rcv_wnd = 0xffff;
+    tcp_update_rcv_ann_wnd(pcb);
+}
 static err_t rx_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
     (void)arg; (void)err;
     if (!p) { R.fin = 1; ENDED |= FIN; return ERR_OK; }
     for (struct pbuf *q = p; q; q = q->next)
         CHECK(BIO_write(SSL_get_rbio(R.ssl), q->payload, q->len) == q->len);
-    tcp_recved(pcb, p->tot_len);
+    wide_recved(pcb);
     pbuf_free(p);
     return ERR_OK;
 }
@@ -84,6 +89,7 @@ static err_t rx_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     SSL_set_bio(R.ssl, r, w);
     SSL_set_accept_state(R.ssl);
     R.pcb = pcb;
+    wide_recved(pcb);
     tcp_recv(pcb, rx_recv);
     tcp_err(pcb, rx_error);
     return ERR_OK;
@@ -158,8 +164,9 @@ _Noreturn static void phone_main(void) {
 
 // ---- The camera ----
 
-static enum { NOTHING, PEER_LOST, LINK_LOST } incident;
-static int over, asked;
+static enum { NOTHING, PEER_LOST, PEER_BACK, PEER_BACK_EARLY, LINK_LOST } incident;
+static int over, asked, accepted;
+static unsigned known_downs, known_ups = 1; // of which the search has been told
 static uint64_t happened, sent_then, deadline, upload_from, upload_to;
 
 static unsigned woken;
@@ -175,9 +182,17 @@ static int pump(void *ctx, uint64_t until) {
     CHECK(t_air < 3000 * (uint64_t)SECOND);
     if (!upload_from && seen->size[UPLOAD]) upload_from = t_air;
     if (!upload_to && seen->answered == REQUESTS) upload_to = t_air;
-    if (incident && !happened && seen->size[UPLOAD] > 1000000) {
+    // As lwip_discover.c does it.
+    if (downs > known_downs) { ++known_downs; aa_link_search_forget(&search, search.link, PHONE.mac, 1); }
+    if (ups > known_ups) { ++known_ups; aa_link_search_back(&search, search.link, PHONE.mac); }
+    if (phone_gone && incident != PEER_LOST && t_air > happened + 7 * SECOND) {
+        phone_gone = 0;
+        wants[1] = 1;
+        last[1].deadline = t_air;
+    }
+    if (incident && !happened && (incident == PEER_BACK_EARLY ? asked == 20 : seen->size[UPLOAD] > 1000000)) {
         happened = t_air;
-        if (incident == PEER_LOST) phone_gone = 1;
+        if (incident != LINK_LOST) phone_gone = 1;
         else {
             CHECK(aa_awdl_netif_link_down(&nif) == AA_AWDL_OK);
             CHECK(aa_link_search_down(&search, netif_get_index(&nif.netif)) == AA_OK);
@@ -185,13 +200,17 @@ static int pump(void *ctx, uint64_t until) {
             over = 1;
         }
     }
-    if (downs) { over = 1; return AA_SEND_FAILED; } // as awdl_netif.h says
     return AA_SEND_GO;
 }
 static int confirm(void *ctx, const aa_send_receiver_hint *hint) {
     (void)ctx;
     CHECK(!strcmp(hint->name, "iPhone") && seen->answered == 1);
     return ++asked < 20 ? AA_LWIP_SEND_ASKING : AA_SEND_GO;
+}
+
+static void on_accepted(void *ctx) {
+    (void)ctx;
+    CHECK(!accepted++ && seen->answered == UPLOAD && !seen->size[UPLOAD]);
 }
 
 static const aa_offer details = {
@@ -210,14 +229,17 @@ static aa_lwip_send_result send_photo(void) {
     aa_endpoint e = {0};
     deadline = now(NULL) + 2000 * (uint64_t)SECOND;
     CHECK(aa_endpoint_select(&e, &search.peers, 0, search.link, now(NULL), deadline) == AA_ENDPOINT_OK);
+    CHECK(aa_link_search_keep(&search, &e, 10 * SECOND) == AA_OK);
     aa_lwip_send_request s = {
         .endpoint = &e, .search = &search, .netif = &nif.netif, .pem = identity, .pem_size = pem_size,
         .now = now, .pump = pump, .confirm = confirm,
         .req = {.peer = AA_TLS_ANYONE, .host = "[fe80::77:ff:fe00:9]:8770", .snapshot = &photo,
-                .offer = &details, .check = user}};
+                .offer = &details, .check = user},
+        .air = {&nif, aa_awdl_netif_present, aa_awdl_netif_keep_awake}, .accepted = on_accepted};
     aa_lwip_send_result r = aa_lwip_send(&s, &work);
     CHECK(!tcp_active_pcbs && !tcp_tw_pcbs && !tcp_bound_pcbs);
-    CHECK(seen->accepted == 2 && !seen->overlapped && asked == 20);
+    CHECK(seen->accepted >= 2 && (seen->accepted == 2 || incident == PEER_BACK_EARLY) && asked == 20);
+    CHECK(accepted == !seen->declines && (!seen->overlapped || incident == PEER_BACK_EARLY));
     return r;
 }
 
@@ -251,9 +273,11 @@ int main(int argc, char **argv) {
     CAMERA.shared = !strcmp(argv[2], "shared") ? 1 : !strcmp(argv[2], "retry") ? 2 : 0;
     loss = (uint32_t)atoi(argv[3]);
     off_from = atoi(argv[4]);
-    incident = !strcmp(argv[1], "peerlost") ? PEER_LOST : !strcmp(argv[1], "linklost") ? LINK_LOST : NOTHING;
+    incident = !strcmp(argv[1], "peerlost") ? PEER_LOST : !strcmp(argv[1], "peerback") ? PEER_BACK :
+               !strcmp(argv[1], "peerback-early") ? PEER_BACK_EARLY : !strcmp(argv[1], "linklost") ? LINK_LOST : NOTHING;
     FILE *f = fopen(argv[argc - 1], "rb");
     CHECK(f && (jpeg_size = fread(jpeg, 1, sizeof jpeg, f)) > 2000000 && !fclose(f));
+    if (!strcmp(argv[1], "large")) for (; jpeg_size < LARGE; ++jpeg_size) jpeg[jpeg_size] = (uint8_t)(rnd() >> 24);
     seen = mmap(NULL, sizeof *seen, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     CHECK(seen != MAP_FAILED && RAND_set_rand_method(&same_every_time));
     seen->declines = !strcmp(argv[1], "decline");
@@ -273,9 +297,10 @@ int main(int argc, char **argv) {
     uint64_t end = t_air;
 
     if (incident == PEER_LOST) {
-        CHECK(happened && end - happened < 8 * (uint64_t)SECOND);
+        // 5 s until it counts as lost, and 10 s in which it may come back.
+        CHECK(happened && end - happened > 14 * (uint64_t)SECOND && end - happened < 18 * (uint64_t)SECOND);
         CHECK(r.send.outcome == AA_SEND_UNKNOWN && r.send.stage == AA_SEND_AT_UPLOAD);
-        CHECK(r.send.stop == AA_SEND_WAIT_FAILED && seen->answered == UPLOAD);
+        CHECK(r.send.stop == AA_SEND_FAILED && r.status == AA_ENDPOINT_GONE && seen->answered == UPLOAD);
     } else if (incident == LINK_LOST) {
         CHECK(r.send.outcome == AA_SEND_UNKNOWN && r.send.stage == AA_SEND_AT_UPLOAD);
         CHECK(r.send.stop == AA_SEND_FAILED && r.status == AA_LWIP_STREAM_LINK && end == happened);
@@ -291,19 +316,20 @@ int main(int argc, char **argv) {
     } else {
         run(3 * SECOND, NULL); // the last ACK
         // The polite end is bounded, so at a high loss it may fail.
-        CHECK(loss > 30 || seen->ended[0] == (NOTIFY | FIN));
+        CHECK(loss > 30 || incident || seen->ended[0] == (NOTIFY | FIN));
         if (seen->declines) {
             CHECK(r.send.outcome == AA_SEND_REFUSED && r.send.stage == AA_SEND_AT_ASK);
             CHECK(r.send.http_status == 401 && !seen->size[UPLOAD]);
         } else {
             CHECK(r.send.outcome == AA_SEND_ACKNOWLEDGED && !r.send.stop && !r.status);
-            CHECK((loss > 30 || seen->ended[1] == (NOTIFY | FIN)) && upload_to > upload_from);
+            CHECK((loss > 30 || incident || seen->ended[1] == (NOTIFY | FIN)) && upload_to > upload_from);
             double t = (double)(upload_to - upload_from) / SECOND;
             printf("%.1f s, %.2f MB/s, end %.2f s, sent %llu, lost %llu, again %llu", t,
                    (double)jpeg_size / 1e6 / t, (double)(end - upload_to) / SECOND,
                    (unsigned long long)frames[0], (unsigned long long)lost, (unsigned long long)repeated);
             // 1.05 MB/s is the most with 12 Mbit/s and the phone always there.
-            if (loss <= 30) CHECK((double)jpeg_size / 1e6 / t > 0.6 * off_from / 16);
+            if (incident) CHECK(downs == 1 && ups == 2);
+            if (loss <= 30 && !incident) CHECK((double)jpeg_size / 1e6 / t > 0.6 * off_from / 16);
             CHECK(identical());
             if (loss == 20 && off_from == 15) { // for the decoder in Python
                 save("discover", DISCOVER);

@@ -43,7 +43,8 @@ static uint32_t rnd(void) {
 
 // The local clock of each process.
 static uint64_t local_at(uint64_t t) { return child ? 777000123 + t + t / 50000 : 5000000 + t; }
-static uint64_t now(void *ctx) { (void)ctx; return local_at(t_air); }
+static uint64_t creep;           // by so much the clock advances each time it is read
+static uint64_t now(void *ctx) { (void)ctx; return local_at(t_air += creep); }
 static uint64_t air_at(uint64_t local) {
     if (local == UINT64_MAX) return local;
     if (local <= local_at(0)) return 0;
@@ -62,6 +63,7 @@ static void on_peer(void *ctx, int kind, const uint8_t mac[6], const uint8_t *na
     const aa_awdl_config *other = child ? &CAMERA : &PHONE;
     CHECK(ctx == &nif && !memcmp(mac, other->mac, 6));
     CHECK(aa_awdl_netif_link_down(&nif) == AA_AWDL_NETIF_STATE); // refused in here
+    CHECK(nif.peer_rssi == (kind == AA_AWDL_PEER_UP ? -40 : AA_AWDL_NO_RSSI));
     if (kind == AA_AWDL_PEER_DOWN) { ++downs; return; }
     CHECK(kind == AA_AWDL_PEER_UP);
     CHECK(length == strlen(other->name) && !memcmp(name, other->name, length));
@@ -532,7 +534,15 @@ static void case_edges(void) {
     uint8_t packet[AA_AWDL_PACKET_MAX + 1] = {0x60}, junk[40] = {0};
     CHECK(a && b && aa_awdl_tick(a, t - 1) == AA_AWDL_CLOCK);
     CHECK(aa_awdl_receive(a, junk, sizeof junk, t - 100000, AA_AWDL_NO_RSSI) == AA_AWDL_OK);
-    CHECK(aa_awdl_receive(a, junk, sizeof junk, t - 100001, AA_AWDL_NO_RSSI) == AA_AWDL_CLOCK);
+    // Only too old: dropped and counted.
+    aa_awdl_status s;
+    aa_awdl_get_status(a, t, &s);
+    CHECK(!s.late && !s.offset);
+    CHECK(aa_awdl_receive(a, junk, sizeof junk, t - 100001, AA_AWDL_NO_RSSI) == AA_AWDL_OK);
+    CHECK(aa_awdl_receive(a, junk, sizeof junk, 0, AA_AWDL_NO_RSSI) == AA_AWDL_OK);
+    aa_awdl_get_status(a, t, &s);
+    CHECK(s.late == 2 && !s.malformed);
+    CHECK(aa_awdl_receive(a, junk, sizeof junk, t + 3601 * (uint64_t)SECOND, 0) == AA_AWDL_CLOCK);
     CHECK(aa_awdl_tick(a, t + 3601 * (uint64_t)SECOND) == AA_AWDL_CLOCK && aa_awdl_tick(a, t) == AA_AWDL_OK);
     CHECK(aa_awdl_receive(a, junk, sizeof junk, t, 200) == AA_AWDL_ARGUMENT);
 
@@ -574,9 +584,71 @@ static void case_edges(void) {
     CHECK(aa_awdl_receive(a, seen[1], lengths[1], t, 0) == AA_AWDL_FULL && accepted == 256);
     CHECK(event(a, AA_AWDL_PACKET) == 256);
 
+    // What there is to log about the peer, and when it is there: always, or as it announces.
+    aa_awdl_peer info;
+    CHECK(aa_awdl_get_peer(a, 0, t + 1500, &info) == 1 && !aa_awdl_get_peer(a, 1, t, &info));
+    CHECK(!memcmp(info.mac, PHONE.mac, 6) && info.usable && info.device_class == 1);
+    CHECK(info.slots == 16 && info.channels[0] == 44 && info.channels[15] == 44);
+    CHECK(info.silent >= 1500 && info.silent < SECOND && info.rssi == AA_AWDL_NO_RSSI);
+    CHECK(aa_awdl_present(a, PHONE.mac, t, 1234) == 1234 && aa_awdl_present(a, broadcast, t, 77) == 77);
+    hide_slots(seen[0], lengths[0]); // from slot 8 on
+    CHECK(aa_awdl_receive(a, seen[0], lengths[0], t, -50) == AA_AWDL_OK);
+    CHECK(aa_awdl_get_peer(a, 0, t, &info) && info.slots == 8 && info.rssi == -50 && !info.channels[8]);
+    for (uint64_t at = t; at < t + 1100000; at += 77777) {
+        uint32_t whole = aa_awdl_present(a, PHONE.mac, at, 16 * SLOT / 1000 + 1), sum = 0;
+        CHECK(whole >= 523 && whole <= 525); // half of each period
+        aa_awdl_get_status(a, at, &s); // since the start of this slot
+        uint32_t into = (SLOT - s.slot_left) / 1000;
+        CHECK(into < 2 || aa_awdl_present(a, PHONE.mac, at, into) == (s.slot < 8 ? into : 0));
+        for (uint32_t ms = 1; ms < 4000; ms = ms * 3 / 2 + 1) { // grows with time, never faster
+            uint32_t n = aa_awdl_present(a, PHONE.mac, at, ms);
+            CHECK(n <= ms && n >= sum);
+            sum = n;
+        }
+    }
+
+    // Echoes: every 20 ms while the peer is there, not for longer than asked, and none while
+    // there is other data.
+    aa_awdl_get_status(a, t, &s);
+    CHECK(aa_awdl_keep_awake(a, broadcast, t, 100) == AA_AWDL_NO_PEER && !s.echoes);
+    int echoes[2] = {0}, off = 0;
+    for (int quiet = 0; quiet < 2; ++quiet) {
+        uint64_t start = t, asked = 0;
+        for (; t < start + 2 * 16 * SLOT; t += 500) {
+            if (t < start + 16 * SLOT && t >= asked) { // for one period, half a second at a time
+                CHECK(aa_awdl_keep_awake(a, PHONE.mac, t, 500) == AA_AWDL_OK);
+                asked = t + 400000;
+            }
+            if (t >= start + 16 * SLOT && !off++) CHECK(aa_awdl_keep_awake(a, PHONE.mac, t, 0) == AA_AWDL_OK);
+            CHECK(aa_awdl_deadline(a) > 0 && aa_awdl_tick(a, t) == AA_AWDL_OK);
+            if (quiet) aa_awdl_send(a, PHONE.mac, packet, 40, t);
+            while (aa_awdl_take_frame(a, t, &f)) {
+                const uint8_t *ip = f.data + MAC + AWDL;
+                if (f.data[0] != DATA || f.length != MAC + AWDL + 52) continue;
+                CHECK(ip[6] == 58 && ip[40] == 128 && !memcmp(f.to, PHONE.mac, 6));
+                aa_awdl_get_status(a, t, &s);
+                CHECK(s.slot < 8);
+                ++echoes[quiet];
+            }
+        }
+        off = 0;
+    }
+    aa_awdl_get_status(a, t, &s);
+    CHECK(s.echoes >= 24 && s.echoes <= 29 && echoes[0] >= 24 && echoes[0] <= 29 + 1);
+    CHECK(echoes[1] <= 2); // Owly's own, every 3 s
+    // Back to every slot, and the other way round for a peer that is lost meanwhile, below.
+    event(a, 0);
+    for (size_t i = MAC + AWDL; i + 3 <= lengths[0]; i += 3u + seen[0][i + 1] + 256u * seen[0][i + 2])
+        if (seen[0][i] == 18) for (int k = 0; k < 16; ++k) { seen[0][i + 9 + 2 * k] = 44; seen[0][i + 10 + 2 * k] = 128; }
+    CHECK(aa_awdl_receive(a, seen[0], lengths[0], t, 0) == AA_AWDL_OK);
+    CHECK(aa_awdl_get_peer(a, 0, t, &info) && info.slots == 16);
+    for (uint64_t end = t + SECOND; t < end; t += 500) { // nothing is left of this
+        CHECK(aa_awdl_tick(a, t) == AA_AWDL_OK);
+        while (aa_awdl_take_frame(a, t, &f));
+    }
+
     // A full queue is refused. What the radio could not take is sent in order, or dropped
     // after 2 s, and never at the edge of a slot.
-    aa_awdl_status s;
     int queued_packets = 0, taken = 0;
     for (;; ++queued_packets) {
         memcpy(packet + 4, &queued_packets, 4);
@@ -601,11 +673,17 @@ static void case_edges(void) {
 
     // Silence.
     int down = event(a, AA_AWDL_PEER_DOWN);
+    CHECK(aa_awdl_keep_awake(a, PHONE.mac, t, 3600000) == AA_AWDL_OK);
     for (uint64_t end = t + 7 * SECOND; t < end; t += 100000) {
         CHECK(aa_awdl_tick(a, t) == AA_AWDL_OK);
         down += event(a, AA_AWDL_PEER_DOWN);
     }
     CHECK(down == 1);
+    aa_awdl_get_status(a, t, &s);
+    uint64_t sent_echoes = s.echoes;
+    for (uint64_t end = t + SECOND; t < end; t += 10000) CHECK(aa_awdl_tick(a, t) == AA_AWDL_OK);
+    aa_awdl_get_status(a, t, &s);
+    CHECK(s.echoes == sent_echoes && aa_awdl_keep_awake(a, PHONE.mac, t, 100) == AA_AWDL_NO_PEER);
 
     // Damaged frames.
     for (int i = 0; i < 300000; ++i) {
@@ -638,7 +716,95 @@ static void case_edges(void) {
     to.addr[2] = PP_HTONL(0x020000ffUL); to.addr[3] = PP_HTONL(0xfe000001UL);
     CHECK(nif.netif.output_ip6(&nif.netif, p, &to) == ERR_OK && nif.lost_out == 1); // no such peer
     pbuf_free(p);
+
+    // Somebody claims our address.
+    const ip6_addr_t *own = netif_ip6_addr(&nif.netif, 0);
+    p = pbuf_alloc(PBUF_RAW, 64, PBUF_POOL);
+    CHECK(p && p->len == 64);
+    uint8_t *claim = p->payload;
+    memset(claim, 0, 64);
+    claim[0] = 0x60; claim[5] = 24; claim[6] = 58; claim[7] = 255;
+    claim[8] = 0xfe; claim[9] = 0x80; claim[23] = 9;     // from fe80::9
+    claim[24] = 0xff; claim[25] = 2; claim[39] = 1;      // to all nodes
+    claim[40] = 136; claim[44] = 0x20;                   // neighbour advertisement, override
+    memcpy(claim + 48, own->addr, 16);
+    uint32_t sum = 24 + 58;
+    for (int i = 8; i < 64; i += 2) sum += (uint32_t)claim[i] << 8 | claim[i + 1];
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    claim[42] = (uint8_t)(~sum >> 8); claim[43] = (uint8_t)~sum;
+    CHECK(nif.netif.input(p, &nif.netif) == ERR_OK);
+    CHECK(netif_ip6_addr_state(&nif.netif, 0) == IP6_ADDR_PREFERRED);
+
+    // Whatever was done to the netif, it works after link_up. Times in the future do no harm.
+    aa_awdl_peer none;
+    for (int i = 0; i < 2; ++i) {
+        CHECK(aa_awdl_netif_link_down(&nif) == AA_AWDL_OK && !netif_is_up(&nif.netif));
+        CHECK(!aa_awdl_netif_status(&nif, &s) && !aa_awdl_netif_peer_at(&nif, 0, &none));
+        CHECK(aa_awdl_netif_present(&nif, seen[0], 50) == 50);
+        aa_awdl_netif_keep_awake(&nif, seen[0], 50);
+        netif_ip6_addr_set_state(&nif.netif, 0, IP6_ADDR_DUPLICATED);
+        CHECK(aa_awdl_netif_link_up(&nif) == AA_AWDL_OK && netif_is_up(&nif.netif) && netif_is_link_up(&nif.netif));
+        CHECK(netif_ip6_addr_state(&nif.netif, 0) == IP6_ADDR_PREFERRED);
+    }
+    CHECK(aa_awdl_netif_receive(&nif, seen[0], lengths[0], now(NULL) + 5 * SECOND, -40) == AA_AWDL_OK);
+    CHECK(aa_awdl_netif_tick(&nif) == AA_AWDL_OK && aa_awdl_netif_status(&nif, &s) && s.received == 1);
+    CHECK(aa_awdl_netif_peer_at(&nif, 0, &none) && !memcmp(none.mac, PHONE.mac, 6));
+
+    // A clock that advances each time it is read, as a real one does.
+    creep = 7;
+    for (int i = 0; i < 20000; ++i) {
+        uint64_t at = now(NULL);
+        if (!(i % 50)) CHECK(aa_awdl_netif_receive(&nif, junk, sizeof junk, at, 0) == AA_AWDL_OK);
+        if (now(NULL) >= aa_awdl_netif_deadline(&nif)) CHECK(aa_awdl_netif_tick(&nif) == AA_AWDL_OK);
+        sys_check_timeouts();
+        while (aa_awdl_netif_take_frame(&nif, &f));
+        aa_awdl_netif_keep_awake(&nif, search.peers.peer[0].ipv6, 100);
+        CHECK(aa_awdl_netif_status(&nif, &s) && !s.late);
+        t_air += rnd() % 300;
+    }
+    creep = 0;
     CHECK(aa_awdl_netif_remove(&nif) == AA_AWDL_OK);
+}
+
+// Frames that waited while the owner was busy, with those from before and after it: all
+// are taken, whatever lwIP sends in between. Only ones given after a tick or take are lost.
+static void case_pause(void) {
+    begin();
+    for (int late = 0; late < 2; ++late) for (uint64_t pause = 50000; pause <= 1600000; pause *= 2) {
+        enum { N = 12 };
+        uint64_t start = now(NULL);
+        t_air += pause;
+        aa_awdl_status s;
+        CHECK(aa_awdl_netif_status(&nif, &s));
+        uint64_t before = s.late, received = s.received;
+        if (late) CHECK(aa_awdl_netif_tick(&nif) == AA_AWDL_OK);
+        for (int i = 0; i < N; ++i) {
+            // An echo request, which lwIP answers at once.
+            uint8_t frame[MAC + AWDL + 48] = {DATA};
+            uint8_t *ip = frame + MAC + AWDL;
+            static const uint8_t llc[AWDL] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, 0, 0, 0, 0, 0x86, 0xdd};
+            memcpy(frame + 4, CAMERA.mac, 6); memcpy(frame + 10, PHONE.mac, 6);
+            memcpy(frame + 16, (uint8_t[]){0, 0x25, 0, 0xff, 0x94, 0x73}, 6);
+            memcpy(frame + MAC, llc, AWDL);
+            ip[0] = 0x60; ip[5] = 8; ip[6] = 58; ip[7] = 255;
+            memcpy(ip + 8, search.peers.peer[0].ipv6, 16);
+            memcpy(ip + 24, netif_ip6_addr(&nif.netif, 0)->addr, 16);
+            ip[40] = 128; ip[47] = (uint8_t)i;
+            uint32_t sum = 8 + 58;
+            for (int k = 8; k < 48; k += 2) sum += (uint32_t)ip[k] << 8 | ip[k + 1];
+            while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+            ip[42] = (uint8_t)(~sum >> 8); ip[43] = (uint8_t)~sum;
+            CHECK(aa_awdl_netif_receive(&nif, frame, sizeof frame, start + pause * (uint64_t)i / N, -40) == AA_AWDL_OK);
+        }
+        CHECK(aa_awdl_netif_status(&nif, &s));
+        CHECK(s.late - before + s.received - received == N);
+        CHECK((s.late > before) == (late && pause > 100000));
+        CHECK(aa_awdl_netif_tick(&nif) == AA_AWDL_OK);
+        offer(1, t_air, NULL, 0, 0);
+        CHECK(run(10 * SECOND, synchronised));
+        run(SECOND, NULL);
+    }
+    aa_lwip_mdns_stop(&mdns);
 }
 
 int main(int argc, char **argv) {
@@ -658,6 +824,7 @@ int main(int argc, char **argv) {
     app = camera_app;
     if (!strcmp(argv[1], "transfer") || CAMERA.shared) case_transfer();
     else if (!strcmp(argv[1], "linkloss")) case_linkloss();
+    else if (!strcmp(argv[1], "pause")) case_pause();
     else return 2;
     close(link_fd);
     CHECK(waitpid(pid, &status, 0) == pid && !status);

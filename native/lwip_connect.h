@@ -31,14 +31,17 @@
 // The deadlines are only noticed by these calls. Independently lwIP gives up by itself
 // about 20 s after the first SYN. Its repeated SYNs belong to this one attempt.
 //
-// LINK LOSS. lwIP's timers may send a SYN between two calls here. So on every link loss,
-// rejoin or replacement the caller must, in this order
-//   1. call netif_set_link_down and netif_set_down at once, also if the interface is already
-//      back, and have the output function of the netif drop everything. The second call
-//      discards packets that still wait for the peer's MAC address
+// LINK LOSS. lwIP's timers may send between two calls here. So
+// on every link loss, rejoin or replacement the caller must, in this order
+//   1. set the link down and the netif down at once, also if the interface is already back:
+//      aa_awdl_netif_link_down for AWDL, else netif_set_link_down and netif_set_down. lwIP
+//      then finds no route, and the second call discards packets that still wait for the
+//      peer's MAC address. The output function of the netif must drop everything by itself
+//      too, as lwIP does not check every packet
 //   2. report it to the search, with aa_link_search_down or _rejoin
-//   3. call aa_lwip_connect_step or _cancel, before netif_set_up, netif_set_link_up,
-//      netif_remove or any change of address. Once connected, aa_lwip_stream_close takes this place.
+//   3. call aa_lwip_connect_step or _cancel, or once connected aa_lwip_stream_close
+//   4. only then set the netif and its link up again, remove it or change its address.
+//      Otherwise the old connection goes on over the new link
 
 enum {
     AA_LWIP_CONNECT_IDLE = 0,      // never started, so zero *c before the first call
