@@ -79,7 +79,8 @@ check: $(LIBRARY)
 # Only headers from those directories and the compiler itself are accepted. The
 # result is still a static library: nothing is linked or run.
 
-TLS_MODULES = tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client
+TLS_MODULES = tls_session tls_writer tls_photo tls_reply tls_offer tls_discover tls_client \
+	send_photo
 TLS_BUILD = $(BUILD)/tls-aarch64
 TLS_OBJECTS = $(TLS_MODULES:%=$(TLS_BUILD)/%.o) $(MODULES:%=$(TLS_BUILD)/%.o)
 TLS_LIBRARY = $(TLS_BUILD)/libairalpha-tls.a
