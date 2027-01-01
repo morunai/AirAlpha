@@ -5,6 +5,7 @@ Nothing is compiled, loaded or run, and there is no camera entry point.
 """
 import argparse
 import hashlib
+import re
 import struct
 import subprocess
 import sys
@@ -14,6 +15,8 @@ MODULES = """tls_session tls_writer tls_photo tls_reply tls_offer tls_discover t
     verified_source endpoint_connect endpoint_tls endpoint_send photo_file send_wait mdns_rx upload
     playback discovery endpoint link_search mdns_input snapshot negotiation transfer photo_transfer
     upload_http upload_reply""".split()
+# These need lwIP. lwip_port/build.py --modules compiles them together with it.
+LWIP_MODULES = "lwip_mdns lwip_stream lwip_connect lwip_send awdl_netif".split()
 # SONAME, and the name of the real file in glibc releases before 2.34.
 RUNTIME = [("libpthread.so.0", "libpthread-2.*.so"), ("libdl.so.2", "libdl-2.*.so"),
            ("libm.so.6", "libm-2.*.so"), ("libc.so.6", "libc-2.*.so")]
@@ -131,7 +134,13 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True, help=text)
     parser.add_argument("--max-glibc", type=glibc, required=True, metavar="2.N",
                         help="fail if the result needs a newer glibc symbol version")
+    parser.add_argument("--lwip-objects", type=Path,
+                        help="optional --out of lwip_port/build.py --modules, to link lwIP too")
+    parser.add_argument("--awdl-lib", type=Path,
+                        help="libairalpha_awdl.a, see awdl/README.md. Goes with --lwip-objects")
     args = parser.parse_args()
+    if bool(args.lwip_objects) != bool(args.awdl_lib):
+        parser.error("--lwip-objects and --awdl-lib go together")
     missing = []
 
     def find(directory, name, pattern=None):
@@ -145,6 +154,11 @@ def main():
 
     lld = find(args.lld.parent, args.lld.name)
     objects = [find(args.objects, m + ".o") for m in MODULES]
+    if args.lwip_objects:
+        # build.py starts with an empty directory, so every other object there is of lwIP.
+        objects += [find(args.lwip_objects, m + ".o") for m in ["port", *LWIP_MODULES]]
+        objects += sorted({o.absolute() for o in args.lwip_objects.glob("*.o")} - set(objects))
+        awdl = find(args.awdl_lib.parent, args.awdl_lib.name)
     openssl = [find(args.openssl_lib, n) for n in ("libssl.a", "libcrypto.a")]
     runtime = [find(args.glibc_runtime, *names) for names in RUNTIME]
     loader = find(args.glibc_runtime, *LOADER)
@@ -161,6 +175,13 @@ def main():
     pthread = [p.absolute() for p in [args.glibc_dev / "libpthread_nonshared.a"] if p.is_file()]
     expected = set().union(*(defined(Elf(o), 2) for o in objects))
     expected = {s for s in expected if s.startswith("aa_")}
+    libraries = []
+    if args.lwip_objects:
+        header = (Path(__file__).absolute().parent / "awdl/awdl.h").read_text()
+        header = re.sub("//.*", "", header)
+        functions = sorted(set(re.findall(r"\b(aa_awdl_\w+)\(", header)))
+        expected |= set(functions)
+        libraries = [awdl, *(x for f in functions for x in ("-u", f))]
 
     args.out.mkdir()
     out = args.out.absolute()
@@ -171,7 +192,7 @@ def main():
          "-z", "text", "-z", "relro", "-z", "now", "-z", "noexecstack", "--eh-frame-hdr",
          "--hash-style=gnu", "--build-id=sha1", "--fatal-warnings", "-soname", NAME,
          "--version-script", out / "exports.ver", "-o", unchecked,
-         crti, begin, *objects, *openssl, libgcc, "--as-needed", *runtime, *pthread,
+         crti, begin, *objects, *libraries, *openssl, libgcc, "--as-needed", *runtime, *pthread,
          nonshared, loader, libgcc, end, crtn],
         check=True, env={"LC_ALL": "C"})  # LLD_* variables must not change the link
     problems = inspect(unchecked, expected, args.max_glibc)

@@ -87,6 +87,18 @@ BIND_NOW or non-executable stack, any other export or dependency, or a glibc
 symbol version above `--max-glibc`. A library that fails these checks keeps the
 suffix `.unchecked`.
 
+### With userspace IPv6 and AWDL
+
+Add `LINK_LWIP=/abs/lwip`, the source described in [lwip_port/README.md](lwip_port/README.md),
+and `LINK_AWDL=/abs/libairalpha_awdl.a`, built as in [awdl/README.md](awdl/README.md), to the
+`make` command for one library that also has lwIP, its port, the AWDL node and the modules
+that need them: `lwip_mdns`, `lwip_stream`, `lwip_connect`, `lwip_send` and `awdl_netif`. Both steps are then run:
+`lwip_port/build.py --modules`, which also makes its own small library, and
+`link_reference.py --lwip-objects`. Without both nothing changes.
+
+`aa_lwip_send` is the way to send when the kernel has no IPv6. `aa_endpoint_send` and the
+modules below it need a kernel socket. lwIP's own symbols are not exported.
+
 The result has not been loaded or run. It has no camera entry point, and passing
 does not show that it works on any particular device. The script does not check
 that the objects and OpenSSL come from the same release.

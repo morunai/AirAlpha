@@ -209,24 +209,31 @@ $(TLS_LIBRARY): $(TLS_OBJECTS) FORCE
 #
 #   make shared-aarch64 BUILD=new-dir TLS_SYSROOT=dir TLS_OPENSSL_INCLUDE=dir \
 #       TLS_OPENSSL_LIB=dir LINK_LLD=file LINK_GLIBC_RUNTIME=dir LINK_GLIBC_DEV=dir \
-#       LINK_GCC_LIB=dir LINK_MAX_GLIBC=2.N
+#       LINK_GCC_LIB=dir LINK_MAX_GLIBC=2.N [LINK_LWIP=dir LINK_AWDL=file]
+#
+# With LINK_LWIP, the pinned source of lwip_port/README.md, and LINK_AWDL, the library of
+# awdl/README.md, the result also has lwIP, the AWDL node and the modules that use them.
 
 PYTHON = python3
 SHARED_BUILD = $(BUILD)/shared-aarch64
-LINK_DIRS = LINK_GLIBC_RUNTIME LINK_GLIBC_DEV LINK_GCC_LIB
-export LINK_LLD LINK_GLIBC_RUNTIME LINK_GLIBC_DEV LINK_GCC_LIB LINK_MAX_GLIBC
+LWIP_BUILD = $(BUILD)/lwip-aarch64
+LINK_DIRS = LINK_GLIBC_RUNTIME LINK_GLIBC_DEV LINK_GCC_LIB $(if $(LINK_LWIP),LINK_LWIP)
+LINK_INPUTS = --lld $(LINK_LLD) --openssl-lib $(TLS_OPENSSL_LIB) \
+	--glibc-runtime $(LINK_GLIBC_RUNTIME) --glibc-dev $(LINK_GLIBC_DEV) \
+	--gcc-lib $(LINK_GCC_LIB) --max-glibc $(LINK_MAX_GLIBC)
+export LINK_LLD LINK_GLIBC_RUNTIME LINK_GLIBC_DEV LINK_GCC_LIB LINK_MAX_GLIBC LINK_LWIP LINK_AWDL
 
 .PHONY: shared-aarch64 link-inputs
 
 link-inputs: tls-paths
 	$(call check-paths,$(LINK_DIRS),d,directory)
-	$(call check-paths,LINK_LLD,f,file)
+	$(call check-paths,LINK_LLD $(if $(LINK_LWIP)$(LINK_AWDL),LINK_AWDL),f,file)
 	@case "$$LINK_MAX_GLIBC" in 2.|2.*[!0-9]*|[!2]*|2|2[!.]*|'') \
 	    echo 'error: LINK_MAX_GLIBC must be 2.N' >&2; exit 1;; esac
 	@[ '$(TLS_KIND)' = a ] || { \
 	    echo 'error: TLS_OPENSSL_LIB must hold only static libssl.a and libcrypto.a' >&2; exit 1; }
-	@[ ! -e '$(SHARED_BUILD)' ] || { \
-	    echo 'error: $(SHARED_BUILD) exists, use a new BUILD directory' >&2; exit 1; }
+	@for dir in '$(SHARED_BUILD)' $(if $(LINK_LWIP),'$(LWIP_BUILD)'); do [ ! -e "$$dir" ] || { \
+	    echo "error: $$dir exists, use a new BUILD directory" >&2; exit 1; }; done
 
 # The objects wait for link-inputs only here, so a bad link input stops before compiling.
 ifneq ($(filter shared-aarch64,$(MAKECMDGOALS)),)
@@ -234,7 +241,8 @@ tls-inputs: link-inputs
 endif
 
 shared-aarch64: link-inputs $(TLS_LIBRARY)
-	$(PYTHON) -I link_reference.py --lld $(LINK_LLD) --objects $(TLS_BUILD) \
-	    --openssl-lib $(TLS_OPENSSL_LIB) --glibc-runtime $(LINK_GLIBC_RUNTIME) \
-	    --glibc-dev $(LINK_GLIBC_DEV) --gcc-lib $(LINK_GCC_LIB) \
-	    --max-glibc $(LINK_MAX_GLIBC) --out $(SHARED_BUILD)
+	$(if $(LINK_LWIP),$(PYTHON) -I lwip_port/build.py $(LINK_INPUTS) --lwip $(LINK_LWIP) \
+	    --sysroot $(TLS_SYSROOT) --openssl-include $(TLS_OPENSSL_INCLUDE) --cc $(CC) \
+	    --modules --out $(LWIP_BUILD))
+	$(PYTHON) -I link_reference.py $(LINK_INPUTS) --objects $(TLS_BUILD) \
+	    $(if $(LINK_LWIP),--lwip-objects $(LWIP_BUILD) --awdl-lib $(LINK_AWDL)) --out $(SHARED_BUILD)

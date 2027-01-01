@@ -1,7 +1,8 @@
 """Opt-in build of lwIP with this port for AArch64 glibc. See README.md.
 
 Takes existing files only and runs nothing but clang and lld: no upstream script or
-makefile, and not the result.
+makefile, and not the result. With --modules it then also compiles the modules that use
+lwIP, for link_reference.py --lwip-objects.
 """
 import argparse
 import hashlib
@@ -14,8 +15,8 @@ from pathlib import Path
 HERE = Path(__file__).absolute().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parent))
-from link_reference import (LOADER, RUNTIME, VERSION_SCRIPT, Elf, defined,  # noqa: E402
-                            glibc, inspect)
+from link_reference import (LOADER, LWIP_MODULES, RUNTIME, VERSION_SCRIPT, Elf,  # noqa: E402
+                            defined, glibc, inspect)
 
 COMMIT = "af676ca4fc19cdd4f2950a0ec3c8c2828ee7ef75"
 SRC_TREE = "fb1791a6aaa6d7854387ffeb337986b37e7a83a8"  # git tree of src/ in COMMIT
@@ -81,6 +82,7 @@ def main():
         parser.add_argument("--" + option, type=Path, required=True, help=text)
     parser.add_argument("--max-glibc", type=glibc, required=True, metavar="2.N",
                         help="fail if the result needs a newer glibc symbol version")
+    parser.add_argument("--modules", action="store_true", help="also compile the modules on lwIP")
     parser.add_argument("--cc", default="clang", help="clang, default %(default)s")
     args = parser.parse_args()
 
@@ -116,11 +118,11 @@ def main():
     env = {"PATH": os.environ.get("PATH", ""), "TMPDIR": str(out), "LC_ALL": "C"}
     resource = subprocess.run([args.cc, "-print-resource-dir"], env=env, check=True,
                               capture_output=True, text=True).stdout.strip()
-    roots = [f"{p}/" for p in (HERE, lwip / "src", sysroot, ssl, resource)]
+    roots = [f"{p}/" for p in (HERE, HERE.parent, lwip / "src", sysroot, ssl, resource)]
     flags = [*CFLAGS, f"--sysroot={sysroot}", "-I", HERE, "-I", lwip / "src/include",
              "-isystem", ssl, "-isystem", ssl / "aarch64-linux-gnu"]
-    objects, total = [], [0, 0, 0]
-    for source in [lwip / "src" / s for s in SOURCES] + [HERE / "port.c"]:
+
+    def build(source):
         # nd6.c has an unused parameter and variable when router solicitation is off.
         quiet = ["-Wno-unused-parameter", "-Wno-unused-variable"] * (source.name == "nd6.c")
         obj = out / (source.stem + ".o")
@@ -130,6 +132,11 @@ def main():
         outside = [h for h in headers if not h.startswith(tuple(roots))]
         if outside:
             raise ValueError(f"headers from outside the inputs: {outside}")
+        return obj
+
+    objects, total = [], [0, 0, 0]
+    for source in [lwip / "src" / s for s in SOURCES] + [HERE / "port.c"]:
+        obj = build(source)
         size = sizes(Elf(obj))
         total = [a + b for a, b in zip(total, size)]
         print(f"{obj.name:16} text {size[0]:6} data {size[1]:4} bss {size[2]:7}")
@@ -159,6 +166,10 @@ def main():
     print("linked with libcrypto: text {} data {} bss {}".format(*sizes(Elf(out / NAME))))
     print("sha256:", hashlib.sha256((out / NAME).read_bytes()).hexdigest())
     print("linked, not loaded or run:", out / NAME)
+    if args.modules:
+        for module in LWIP_MODULES:
+            build(HERE.parent / f"{module}.c")
+        print("compiled, not linked:", *LWIP_MODULES)
 
 
 if __name__ == "__main__":

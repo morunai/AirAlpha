@@ -2,7 +2,7 @@
 
 AirAlpha explores sending an original JPEG from Sony α6700 playback directly to the built-in AirDrop receiver on an iPhone. The goal is offline transfer without a companion app, a computer or an accessory.
 
-**Status — offline development only.** The C library builds for Linux AArch64. It has never been run on an α6700 or tested against an iPhone. There is no camera installer or flashable image.
+**Status — offline development only.** The library builds for Linux AArch64, including userspace IPv6 (lwIP) and an AWDL node (owly). On a Mac, photo transfer over lwIP and AWDL between two simulated nodes work in separate in-memory tests. There is no radio backend. It has never been run on an α6700 or tested against an iPhone. There is no camera installer or flashable image.
 
 ## Current scope
 

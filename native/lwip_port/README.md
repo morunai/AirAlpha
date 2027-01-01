@@ -34,7 +34,8 @@ python3 native/lwip_port/build.py \
 
 `--out` receives one object per source file and `libairalpha-lwip-reference.so`, which only
 shows that the link closes. The script fails on a warning, a header from outside the inputs,
-an import that is not on its list, or any failed check of `link_reference.py`.
+an import that is not on its list, or any failed check of `link_reference.py`. With `--modules`
+it also compiles the modules that use lwIP, see "With userspace IPv6 and AWDL" in BUILD.md.
 
 Code that includes lwIP headers needs `-I native/lwip_port -I lwip/src/include`.
 
